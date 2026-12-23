@@ -26,20 +26,78 @@ One user-level GitHub Project holds cards from any repo. Its `Status` field must
 - Only comments by `owner` count as feedback. Daemon comments carry the `🤖 **agentd**` marker and are skipped.
 - Agents always run without user hooks and without Co-Authored-By trailers. `git push`, `systemctl` and `sudo` are denied.
 
+## Requirements
+
+- Linux or macOS with Python 3.11+ (uses only the standard library)
+- `git`
+- [GitHub CLI](https://cli.github.com/) (`gh`), logged in with the `project` scope
+- [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`), logged in
+- Optional: `notify-send` for desktop notifications, systemd for running it as a user service
+
+agentd stores no credentials of its own. It runs `gh` and `claude`, which use their own logins.
+
 ## Setup
 
-```sh
-gh auth refresh -s project          # gh needs the project scope
-cp config.example.toml ~/.config/agentd/config.toml   # edit repos + project number
-python3 agentd.py once              # one pass, waits for launched agents
-ln -s ~/src/agentd/contrib/agentd.service ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now agentd
-journalctl --user -u agentd -f
-python3 agentd.py status            # tasks, phases, PRs
-```
+1. **Install the script.**
+
+   ```sh
+   git clone https://github.com/HallowDance/agentd.git
+   mkdir -p ~/.local/bin
+   ln -s "$PWD/agentd/agentd.py" ~/.local/bin/agentd
+   ```
+
+2. **Give `gh` access to Projects.**
+
+   ```sh
+   gh auth login                 # if needed
+   gh auth refresh -s project
+   ```
+
+3. **Create the board.** Create a project under your user account (`github.com/users/<you>/projects`; organization projects are not supported). Edit its `Status` field so it has exactly the options in the table above. Add issues from any of your repos as cards.
+
+4. **Configure.**
+
+   ```sh
+   mkdir -p ~/.config/agentd
+   cp agentd/config.example.toml ~/.config/agentd/config.toml
+   $EDITOR ~/.config/agentd/config.toml
+   ```
+
+   Set `owner` to your GitHub login, `project` to the board number from its URL, and add a `[repos."owner/name"]` table for every repo agents may work on. `path` must point at an existing local clone with an `origin` remote. Set `AGENTD_CONFIG` to use a different config path. The config is re-read on every poll, so you don't need to restart after editing it.
+
+5. **Try one pass.**
+
+   ```sh
+   agentd once      # one poll; waits for any agents it launched
+   agentd status    # tasks, phases, PRs
+   ```
+
+6. **Run it as a service (systemd).**
+
+   ```sh
+   mkdir -p ~/.config/systemd/user
+   cp agentd/contrib/agentd.service ~/.config/systemd/user/
+   systemctl --user daemon-reload && systemctl --user enable --now agentd
+   journalctl --user -u agentd -f
+   ```
+
+   The unit runs `~/.local/bin/agentd`. User services get a minimal `PATH`, so if `gh` or `claude` aren't in `/usr/bin` or `/usr/local/bin`, add a line such as `Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin` under `[Service]`. To keep the service running after you log out, run `loginctl enable-linger`.
+
+## Files
+
+| Path | Contents |
+|---|---|
+| `~/.config/agentd/config.toml` | Board, repos and limits (see `config.example.toml`) |
+| `~/.local/state/agentd/agentd.db` | Task state and Claude session IDs (SQLite) |
+| `worktree_root` (default `~/agents/worktrees`) | One git worktree per issue |
 
 ## Safety
 
-Agents run unattended with `permission_mode` (default `auto`). Put only issues you wrote on the board. An issue body on a public repo written by someone else is an untrusted prompt.
+Agents run unattended with `permission_mode` (default `auto`) and your local credentials: your git config, your `gh` login, your Claude account. Treat every card as code you are about to run.
 
-Built with Claude Code.
+- Put only issues you wrote on the board. An issue body on a public repo written by someone else is an untrusted prompt.
+- Only comments by `owner` are passed to the agent as feedback. Comments by anyone else are ignored.
+- `git push`, `systemctl` and `sudo` are always denied. Tighten things further per repo with `disallowed_tools`, or use `permission_mode = "acceptEdits"`.
+- The `setup` command from the config runs through `bash` in every new worktree.
+
+Built with Claude Code. Released under the [MIT License](LICENSE).
