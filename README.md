@@ -100,4 +100,4 @@ Agents run unattended with `permission_mode` (default `auto`) and your local cre
 - `git push`, `systemctl` and `sudo` are always denied. Tighten things further per repo with `disallowed_tools`, or use `permission_mode = "acceptEdits"`.
 - The `setup` command from the config runs through `bash` in every new worktree.
 
-Built with Claude Code.
+Built with Claude Code. Released under the [MIT License](LICENSE).
