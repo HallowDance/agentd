@@ -313,7 +313,9 @@ class Daemon:
             ahead = int(sh(["git", "rev-list", "--count", f"origin/{t['base']}..HEAD"], cwd=t["worktree"]).strip())
             if not ahead:
                 return self.park(t, f"I finished but made no commits:\n\n{summary}")
-            sh(["git", "push", "-u", "--force-with-lease", "origin", t["branch"]], cwd=t["worktree"])
+            # gh's credential helper covers https remotes (ssh ones ignore it)
+            sh(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+                "push", "-u", "--force-with-lease", "origin", t["branch"]], cwd=t["worktree"])
             if t["pr"]:
                 sh(["gh", "pr", "comment", str(t["pr"]), "-R", repo, "--body", f"{MARK}\n\n{summary}"])
             else:
