@@ -204,6 +204,12 @@ class Daemon:
             repo = c.get("repository", "")
             repo = repo if "/" in repo else f"{self.owner}/{repo}"
             if repo not in self.repos:
+                if it.get("status") == "Ready":
+                    log.warning("%s#%s is Ready but %s is not in the config", repo, c.get("number"), repo)
+                    self.comment(repo, c["number"], f"`{repo}` is not in the agentd config, so no agent "
+                                 f"can take this. Add a `[repos.\"{repo}\"]` table with its local `path`, "
+                                 "then move the card back to **Ready**.")
+                    self.board.set_status(it["id"], "Needs input")
                 continue
             key = f"{repo}#{c['number']}"
             if key in self.running:
