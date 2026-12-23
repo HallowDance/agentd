@@ -63,7 +63,7 @@ agentd stores no credentials of its own. It runs `gh` and `claude`, which use th
    $EDITOR ~/.config/agentd/config.toml
    ```
 
-   Set `owner` to your GitHub login, `project` to the board number from its URL, and add a `[repos."owner/name"]` table for every repo agents may work on. `path` must point at an existing local clone with an `origin` remote. Set `AGENTD_CONFIG` to use a different config path. The config is re-read on every poll, so you don't need to restart after editing it.
+   Set `owner` to your GitHub login, `project` to the board number from its URL, Any repo with a card on the board works without config: agentd finds a local clone whose `origin` points at it under `search_roots` (default: your home directory, 5 levels deep), or clones it into `clone_root` (default `~/agents/repos`). Add a `[repos."owner/name"]` table only to pick a specific clone (`path`) or to set per-repo options. Set `AGENTD_CONFIG` to use a different config path. The config is re-read on every poll, so you don't need to restart after editing it.
 
 5. **Try one pass.**
 

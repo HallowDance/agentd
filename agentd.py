@@ -117,7 +117,8 @@ class Daemon:
     def __init__(self, cfg):
         self.cfg = cfg
         self.owner = cfg["owner"]
-        self.repos = cfg["repos"]
+        self.repos = cfg.get("repos", {})
+        self.clones = None  # "owner/name" (lowercase) -> local clone path, from scan_clones()
         self.board = Board(self.owner, cfg["project"])
         self.root = Path(cfg.get("worktree_root", "~/agents/worktrees")).expanduser()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -194,8 +195,8 @@ class Daemon:
         # (a restart would park every running agent).
         try:
             self.cfg = tomllib.loads(CONFIG.read_text())
-            self.repos = self.cfg["repos"]
-        except (OSError, tomllib.TOMLDecodeError, KeyError):
+            self.repos = self.cfg.get("repos", {})
+        except (OSError, tomllib.TOMLDecodeError):
             log.exception("config reload failed; keeping the previous one")
         for it in self.board.items():
             c = it.get("content") or {}
@@ -203,14 +204,6 @@ class Daemon:
                 continue
             repo = c.get("repository", "")
             repo = repo if "/" in repo else f"{self.owner}/{repo}"
-            if repo not in self.repos:
-                if it.get("status") == "Ready":
-                    log.warning("%s#%s is Ready but %s is not in the config", repo, c.get("number"), repo)
-                    self.comment(repo, c["number"], f"`{repo}` is not in the agentd config, so no agent "
-                                 f"can take this. Add a `[repos.\"{repo}\"]` table with its local `path`, "
-                                 "then move the card back to **Ready**.")
-                    self.board.set_status(it["id"], "Needs input")
-                continue
             key = f"{repo}#{c['number']}"
             if key in self.running:
                 continue
@@ -238,11 +231,47 @@ class Daemon:
         self.running[key] = th
         th.start()
 
+    # --- repos -------------------------------------------------------------
+
+    def repo_conf(self, repo):
+        """The repo's [repos] table if it has one, else a local clone found or made on demand."""
+        rc = next((v for k, v in self.repos.items() if k.lower() == repo.lower()), None)
+        if rc:
+            return rc
+        if self.clones is None or repo.lower() not in self.clones:
+            self.clones = self.scan_clones()
+        if repo.lower() not in self.clones:
+            dest = Path(self.cfg.get("clone_root", "~/agents/repos")).expanduser() / repo.split("/")[1]
+            log.info("no local clone of %s; cloning into %s", repo, dest)
+            sh(["gh", "repo", "clone", repo, str(dest)])
+            self.clones[repo.lower()] = str(dest)
+        return {"path": self.clones[repo.lower()]}
+
+    def scan_clones(self):
+        """Map GitHub repos to local clones under search_roots (shallowest clone wins)."""
+        skip = {"node_modules", "target", "venv", "__pycache__"}
+        found = {}
+        for top in self.cfg.get("search_roots", ["~"]) + [self.cfg.get("clone_root", "~/agents/repos")]:
+            top = os.path.expanduser(top)
+            for root, dirs, _ in os.walk(top):
+                if ".git" in dirs:
+                    url = subprocess.run(["git", "-C", root, "remote", "get-url", "origin"],
+                                         capture_output=True, text=True).stdout.strip()
+                    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
+                    if m and (m[1].lower() not in found or root.count(os.sep) < found[m[1].lower()].count(os.sep)):
+                        found[m[1].lower()] = root
+                depth = root.count(os.sep) - top.count(os.sep)
+                dirs[:] = sorted(d for d in dirs if depth < 5 and not d.startswith(".") and d not in skip
+                                 and os.path.join(root, d) != str(self.root))
+        return found
+
     def prepare(self, key, repo, issue, item_id):
-        rc = self.repos[repo]
+        rc = self.repo_conf(repo)
         src = Path(rc["path"]).expanduser()
-        base = rc.get("base") or sh(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-                                    cwd=src).strip().removeprefix("origin/")
+        head = ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"]
+        if not rc.get("base") and subprocess.run(head, cwd=src, capture_output=True).returncode:
+            sh(["git", "remote", "set-head", "origin", "--auto"], cwd=src)
+        base = rc.get("base") or sh(head, cwd=src).strip().removeprefix("origin/")
         sh(["git", "fetch", "origin", base], cwd=src)
         slug = re.sub(r"[^a-z0-9]+", "-", issue["title"].lower()).strip("-")[:40]
         branch = f"agent/{issue['number']}-{slug}"
@@ -286,7 +315,7 @@ class Daemon:
             self.running.pop(key, None)
 
     def run_claude(self, t, prompt):
-        rc = self.repos[t["repo"]]
+        rc = self.repo_conf(t["repo"])
         settings = {"disableAllHooks": True, "includeCoAuthoredBy": False}
         args = ["claude", "-p", prompt, "--output-format", "json",
                 "--permission-mode", rc.get("permission_mode", self.cfg.get("permission_mode", "auto")),
@@ -343,7 +372,7 @@ class Daemon:
         self.notify(f"{t['key']} needs input")
 
     def cleanup(self, t):
-        src = Path(self.repos[t["repo"]]["path"]).expanduser()
+        src = Path(self.repo_conf(t["repo"])["path"]).expanduser()
         r = subprocess.run(["git", "worktree", "remove", t["worktree"]], cwd=src, capture_output=True, text=True)
         if r.returncode and Path(t["worktree"]).exists():
             log.warning("keeping %s: %s", t["worktree"], r.stderr.strip())

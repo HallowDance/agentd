@@ -10,8 +10,11 @@ permission_mode = "auto"      # classifier-approved tool use; "acceptEdits" is s
 worktree_root = "~/agents/worktrees"
 notify_cmd = ["notify-send", "agentd"]   # [] disables desktop notifications
 
-# Only repos listed here are touched. Everything else on the board is ignored.
-# `path` is an existing local clone with an `origin` remote.
+# search_roots = ["~"]           # where to look for local clones of the board's repos
+# clone_root = "~/agents/repos"  # repos with no local clone are cloned here
+
+# Optional per-repo settings. Repos without a table still work; they use the
+# clone found under search_roots. `path` picks a specific local clone.
 [repos."your-github-login/some-repo"]
 path = "~/src/some-repo"
 
