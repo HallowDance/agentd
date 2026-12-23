@@ -1,17 +1,23 @@
-owner = "HallowDance"
-project = 1                 # number from the project URL: github.com/users/HallowDance/projects/<N>
+# Copy to ~/.config/agentd/config.toml (or point AGENTD_CONFIG at another path).
+
+owner = "your-github-login"   # owns the project board; only this user's comments count as feedback
+project = 1                   # number from the project URL: github.com/users/<owner>/projects/<N>
 poll_seconds = 120
 max_parallel = 2
 timeout_minutes = 60
-permission_mode = "auto"    # classifier-approved tool use; "acceptEdits" is stricter
+permission_mode = "auto"      # classifier-approved tool use; "acceptEdits" is stricter
 # model = "opus"
 worktree_root = "~/agents/worktrees"
-notify_cmd = ["notify-send", "agentd"]
+notify_cmd = ["notify-send", "agentd"]   # [] disables desktop notifications
 
 # Only repos listed here are touched. Everything else on the board is ignored.
-[repos."HallowDance/adventure_realms"]
-path = "~/hobbies/dev/python/mmo"
-setup = "ln -s ~/hobbies/dev/python/mmo/venv venv"   # runs once in each new worktree
+# `path` is an existing local clone with an `origin` remote.
+[repos."your-github-login/some-repo"]
+path = "~/src/some-repo"
 
-[repos."HallowDance/btd"]
-path = "~/hobbies/dev/python/btd"
+[repos."your-github-login/another-repo"]
+path = "~/src/another-repo"
+setup = "ln -s ~/src/another-repo/.venv .venv"   # runs once in each new worktree
+# base = "main"                                  # default: origin's HEAD branch
+# Per-repo overrides: model, permission_mode, timeout_minutes,
+# allowed_tools = ["Bash(make test:*)"], disallowed_tools = ["Bash(rm:*)"]

@@ -29,7 +29,7 @@ STATUSES = ["Backlog", "Ready", "In progress", "Needs input", "In review", "Done
 PARKED = {"review": "In review", "waiting": "Needs input"}  # task phase -> card status
 
 # Always denied, on top of the per-repo lists: the daemon pushes, never the agent,
-# and agents must not touch services (the mmo checkout serves production).
+# and agents must not touch services running from the source checkouts.
 BASE_DISALLOWED = ["Bash(git push:*)", "Bash(systemctl:*)", "Bash(sudo:*)"]
 
 SYSTEM_PROMPT = """\
