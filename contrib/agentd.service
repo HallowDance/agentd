@@ -1,0 +1,13 @@
+[Unit]
+Description=agentd: GitHub Projects board -> Claude Code agents -> PRs
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/hobbies/dev/python/agentd/agentd.py run
+Restart=on-failure
+RestartSec=30
+# Agents keep running until their own timeout; let in-flight work be parked by recover() on restart
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

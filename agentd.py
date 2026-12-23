@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""agentd: GitHub Projects board -> headless Claude Code agents -> pull requests.
+
+Card flow (Status field):
+  Ready        -> daemon picks it up (fresh task, or resume with new feedback)
+  In progress  -> agent running in a worktree on branch agent/<n>-<slug>
+  Needs input  -> agent asked questions on the issue; your reply resumes it
+  In review    -> PR open; comment on it, then move the card to Ready to iterate
+  Done         -> worktree removed
+"""
+import argparse
+import json
+import logging
+import os
+import re
+import sqlite3
+import subprocess
+import threading
+import time
+import tomllib
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+MARK = "🤖 **agentd**"
+CONFIG = Path(os.environ.get("AGENTD_CONFIG", "~/.config/agentd/config.toml")).expanduser()
+STATE_DIR = Path("~/.local/state/agentd").expanduser()
+STATUSES = ["Backlog", "Ready", "In progress", "Needs input", "In review", "Done"]
+
+# Always denied, on top of the per-repo lists: the daemon pushes, never the agent,
+# and agents must not touch services (the mmo checkout serves production).
+BASE_DISALLOWED = ["Bash(git push:*)", "Bash(systemctl:*)", "Bash(sudo:*)"]
+
+SYSTEM_PROMPT = """\
+You are an autonomous developer working on GitHub issue {repo}#{number}, unattended.
+You are in a git worktree on branch {branch}. Nobody is watching the terminal.
+
+- Read CLAUDE.md / README first and follow the repo's conventions.
+- If the issue is ambiguous, or a decision is genuinely the owner's, stop and ask instead of guessing.
+- Commit your work on the current branch with clear messages. Do not add Co-Authored-By trailers.
+- Do not push, switch branches, touch other checkouts, or restart services. The daemon pushes and opens the PR.
+- Run the project's build/tests when they exist and say what you ran.
+
+Your FINAL message must start with exactly one of:
+DONE: <PR description in markdown: what changed, how you verified it, what the reviewer should check>
+NEEDS_INPUT: <numbered questions for the owner>
+"""
+
+log = logging.getLogger("agentd")
+
+
+def sh(args, cwd=None, check=True):
+    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+    if check and r.returncode:
+        raise RuntimeError(f"{' '.join(args[:3])} failed: {r.stderr.strip()[-1500:]}")
+    return r.stdout
+
+
+def gh_json(*args):
+    return json.loads(sh(["gh", *args]))
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def parse_ts(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+class Board:
+    def __init__(self, owner, number):
+        self.owner, self.number = owner, str(number)
+        self.project_id = gh_json("project", "view", self.number, "--owner", owner, "--format", "json")["id"]
+        fields = gh_json("project", "field-list", self.number, "--owner", owner, "--format", "json")["fields"]
+        status = next(f for f in fields if f["name"] == "Status")
+        self.field_id = status["id"]
+        self.options = {o["name"]: o["id"] for o in status["options"]}
+        missing = [s for s in STATUSES if s not in self.options]
+        if missing:
+            raise SystemExit(f"Status field is missing options: {missing}")
+
+    def items(self):
+        out = gh_json("project", "item-list", self.number, "--owner", self.owner, "--format", "json", "--limit", "500")
+        return out["items"]
+
+    def set_status(self, item_id, status):
+        sh(["gh", "project", "item-edit", "--id", item_id, "--project-id", self.project_id,
+            "--field-id", self.field_id, "--single-select-option-id", self.options[status]])
+
+
+class Daemon:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.owner = cfg["owner"]
+        self.repos = cfg["repos"]
+        self.board = Board(self.owner, cfg["project"])
+        self.root = Path(cfg.get("worktree_root", "~/agents/worktrees")).expanduser()
+        self.root.mkdir(parents=True, exist_ok=True)
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(STATE_DIR / "agentd.db", check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("""create table if not exists tasks(
+            key text primary key, repo text, number int, item_id text, title text,
+            branch text, worktree text, base text, session text, pr int,
+            phase text, since text)""")
+        self.lock = threading.Lock()
+        self.running = {}
+
+    # --- state ---------------------------------------------------------------
+
+    def get(self, key):
+        with self.lock:
+            return self.db.execute("select * from tasks where key=?", (key,)).fetchone()
+
+    def put(self, key, **kw):
+        with self.lock:
+            cols = ", ".join(kw)
+            marks = ", ".join("?" * len(kw))
+            updates = ", ".join(f"{k}=excluded.{k}" for k in kw)
+            self.db.execute(f"insert into tasks(key, {cols}) values(?, {marks}) "
+                            f"on conflict(key) do update set {updates}", (key, *kw.values()))
+            self.db.commit()
+
+    def recover(self):
+        """Tasks that were running when the daemon died get parked for the owner."""
+        for t in self.db.execute("select * from tasks where phase='running'").fetchall():
+            log.warning("recovering interrupted task %s", t["key"])
+            self.comment(t["repo"], t["number"], "The daemon restarted while I was working. "
+                         "Move the card to **Ready** to resume.")
+            self.board.set_status(t["item_id"], "Needs input")
+            self.put(t["key"], phase="waiting")
+
+    # --- github --------------------------------------------------------------
+
+    def comment(self, repo, number, body):
+        sh(["gh", "issue", "comment", str(number), "-R", repo, "--body", f"{MARK}\n\n{body}"])
+
+    def notify(self, msg):
+        cmd = self.cfg.get("notify_cmd", ["notify-send", "agentd"])
+        if cmd:
+            subprocess.run([*cmd, msg], capture_output=True)
+
+    def feedback(self, t):
+        """Owner comments on the issue and PR posted since the agent's last run."""
+        since = parse_ts(t["since"])
+        found = []
+
+        def add(login, ts, body, where):
+            if login == self.owner and MARK not in (body or "") and body and parse_ts(ts) > since:
+                found.append((ts, f"[{where}]\n{body.strip()}"))
+
+        repo, n = t["repo"], t["number"]
+        for c in gh_json("issue", "view", str(n), "-R", repo, "--json", "comments")["comments"]:
+            add(c["author"]["login"], c["createdAt"], c["body"], "issue comment")
+        if t["pr"]:
+            pr = gh_json("pr", "view", str(t["pr"]), "-R", repo, "--json", "comments,reviews")
+            for c in pr["comments"]:
+                add(c["author"]["login"], c["createdAt"], c["body"], "PR comment")
+            for r in pr["reviews"]:
+                add(r["author"]["login"], r["submittedAt"], r["body"], f"PR review ({r['state']})")
+            for c in gh_json("api", f"repos/{repo}/pulls/{t['pr']}/comments", "--paginate"):
+                add(c["user"]["login"], c["created_at"], c["body"], f"PR inline comment on {c['path']}:{c.get('line')}")
+        return "\n\n".join(body for _, body in sorted(found))
+
+    # --- loop ----------------------------------------------------------------
+
+    def tick(self):
+        for it in self.board.items():
+            c = it.get("content") or {}
+            if c.get("type") != "Issue":
+                continue
+            repo = c.get("repository", "")
+            repo = repo if "/" in repo else f"{self.owner}/{repo}"
+            if repo not in self.repos:
+                continue
+            key = f"{repo}#{c['number']}"
+            if key in self.running:
+                continue
+            status, t = it.get("status"), self.get(key)
+            full = len(self.running) >= self.cfg.get("max_parallel", 2)
+
+            if status == "Ready" and not full:
+                fb = self.feedback(t) if t and t["session"] else None
+                self.launch(key, repo, c, it["id"], fb)
+            elif status == "Needs input" and t and t["session"] and not full:
+                fb = self.feedback(t)
+                if fb:
+                    self.launch(key, repo, c, it["id"], fb)
+            elif status == "Done" and t and t["phase"] != "done":
+                self.cleanup(t)
+
+    def launch(self, key, repo, issue, item_id, feedback):
+        log.info("launching %s (%s)", key, "resume" if feedback is not None else "new")
+        th = threading.Thread(target=self.job, args=(key, repo, issue, item_id, feedback), daemon=True)
+        self.running[key] = th
+        th.start()
+
+    def prepare(self, key, repo, issue, item_id):
+        rc = self.repos[repo]
+        src = Path(rc["path"]).expanduser()
+        base = rc.get("base") or sh(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+                                    cwd=src).strip().removeprefix("origin/")
+        sh(["git", "fetch", "origin", base], cwd=src)
+        slug = re.sub(r"[^a-z0-9]+", "-", issue["title"].lower()).strip("-")[:40]
+        branch = f"agent/{issue['number']}-{slug}"
+        wt = self.root / f"{repo.split('/')[1]}-{issue['number']}"
+        if not wt.exists():
+            sh(["git", "worktree", "add", "-B", branch, str(wt), f"origin/{base}"], cwd=src)
+            if rc.get("setup"):
+                sh(["bash", "-c", rc["setup"]], cwd=wt)
+        self.put(key, repo=repo, number=issue["number"], item_id=item_id, title=issue["title"],
+                 branch=branch, worktree=str(wt), base=base, session=None, pr=None,
+                 phase="running", since=utcnow().isoformat())
+        return self.get(key)
+
+    def job(self, key, repo, issue, item_id, feedback):
+        started = utcnow().isoformat()
+        n = issue["number"]
+        try:
+            self.board.set_status(item_id, "In progress")
+            t = self.get(key)
+            if t and t["session"] and Path(t["worktree"]).exists():
+                self.put(key, item_id=item_id, phase="running")
+                prompt = ("New feedback from the owner:\n\n" + feedback) if feedback else \
+                    "The owner moved the card back to Ready without new comments. Re-check your work and finish."
+            else:
+                t = self.prepare(key, repo, issue, item_id)
+                prompt = f"# {issue['title']}\n\n{issue.get('body') or '(no description)'}"
+            self.put(key, since=started)
+            result, session = self.run_claude(t, prompt)
+            self.put(key, session=session)
+            self.handle(self.get(key), result)
+        except Exception as e:
+            log.exception("%s failed", key)
+            try:
+                self.comment(repo, n, f"Run failed:\n\n```\n{str(e)[-1500:]}\n```\n\nMove the card to **Ready** to retry.")
+                self.board.set_status(item_id, "Needs input")
+            except Exception:
+                log.exception("could not report failure for %s", key)
+            self.put(key, phase="waiting")
+            self.notify(f"{key} failed")
+        finally:
+            self.running.pop(key, None)
+
+    def run_claude(self, t, prompt):
+        rc = self.repos[t["repo"]]
+        settings = {"disableAllHooks": True, "includeCoAuthoredBy": False}
+        args = ["claude", "-p", prompt, "--output-format", "json",
+                "--permission-mode", rc.get("permission_mode", self.cfg.get("permission_mode", "auto")),
+                "--settings", json.dumps(settings),
+                "--append-system-prompt", SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"]),
+                "--disallowedTools", *BASE_DISALLOWED, *rc.get("disallowed_tools", [])]
+        if rc.get("allowed_tools"):
+            args += ["--allowedTools", *rc["allowed_tools"]]
+        if model := rc.get("model", self.cfg.get("model")):
+            args += ["--model", model]
+        if t["session"]:
+            args += ["--resume", t["session"]]
+        else:
+            args += ["--session-id", str(uuid.uuid4())]
+        timeout = 60 * rc.get("timeout_minutes", self.cfg.get("timeout_minutes", 60))
+        r = subprocess.run(args, cwd=t["worktree"], capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL)
+        try:
+            out = json.loads(r.stdout)
+        except json.JSONDecodeError:
+            raise RuntimeError(f"claude exited {r.returncode}: {(r.stderr or r.stdout).strip()[-1500:]}")
+        if out.get("is_error"):
+            raise RuntimeError(f"claude error: {str(out.get('result'))[-1500:]}")
+        return (out.get("result") or "").strip(), out["session_id"]
+
+    def handle(self, t, result):
+        key, repo, n = t["key"], t["repo"], t["number"]
+        if result.startswith("DONE:"):
+            summary = result.removeprefix("DONE:").strip()
+            ahead = int(sh(["git", "rev-list", "--count", f"origin/{t['base']}..HEAD"], cwd=t["worktree"]).strip())
+            if not ahead:
+                return self.park(t, f"I finished but made no commits:\n\n{summary}")
+            sh(["git", "push", "-u", "--force-with-lease", "origin", t["branch"]], cwd=t["worktree"])
+            if t["pr"]:
+                sh(["gh", "pr", "comment", str(t["pr"]), "-R", repo, "--body", f"{MARK}\n\n{summary}"])
+            else:
+                url = sh(["gh", "pr", "create", "-R", repo, "--head", t["branch"], "--base", t["base"],
+                          "--title", t["title"], "--body", f"Closes #{n}\n\n{summary}\n\n---\n{MARK}"]).strip()
+                self.put(key, pr=int(url.rstrip("/").rsplit("/", 1)[1]))
+            self.board.set_status(t["item_id"], "In review")
+            self.put(key, phase="review")
+            self.notify(f"{key} ready for review")
+        elif result.startswith("NEEDS_INPUT:"):
+            self.park(t, result.removeprefix("NEEDS_INPUT:").strip() + "\n\n_Reply here and I'll continue._")
+        else:
+            self.park(t, f"I stopped without a DONE/NEEDS_INPUT verdict. Last message:\n\n{result[-3000:]}")
+
+    def park(self, t, body):
+        self.comment(t["repo"], t["number"], body)
+        self.board.set_status(t["item_id"], "Needs input")
+        self.put(t["key"], phase="waiting")
+        self.notify(f"{t['key']} needs input")
+
+    def cleanup(self, t):
+        src = Path(self.repos[t["repo"]]["path"]).expanduser()
+        r = subprocess.run(["git", "worktree", "remove", t["worktree"]], cwd=src, capture_output=True, text=True)
+        if r.returncode and Path(t["worktree"]).exists():
+            log.warning("keeping %s: %s", t["worktree"], r.stderr.strip())
+        self.put(t["key"], phase="done")
+        log.info("cleaned up %s", t["key"])
+
+    def run(self):
+        self.recover()
+        poll = self.cfg.get("poll_seconds", 120)
+        while True:
+            try:
+                self.tick()
+            except Exception:
+                log.exception("tick failed")
+            time.sleep(poll)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=["run", "once", "status"], nargs="?", default="run")
+    a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    cfg = tomllib.loads(CONFIG.read_text())
+    if a.cmd == "status":
+        db = sqlite3.connect(STATE_DIR / "agentd.db")
+        for row in db.execute("select key, phase, pr, branch from tasks order by key"):
+            print(*row, sep="\t")
+        return
+    d = Daemon(cfg)
+    if a.cmd == "once":
+        d.tick()
+        for th in list(d.running.values()):
+            th.join()
+    else:
+        d.run()
+
+
+if __name__ == "__main__":
+    main()
