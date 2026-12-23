@@ -190,6 +190,13 @@ class Daemon:
     # --- loop ----------------------------------------------------------------
 
     def tick(self):
+        # Re-read the config so new repos and limits apply without a restart
+        # (a restart would park every running agent).
+        try:
+            self.cfg = tomllib.loads(CONFIG.read_text())
+            self.repos = self.cfg["repos"]
+        except (OSError, tomllib.TOMLDecodeError, KeyError):
+            log.exception("config reload failed; keeping the previous one")
         for it in self.board.items():
             c = it.get("content") or {}
             if c.get("type") != "Issue":
