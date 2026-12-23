@@ -26,6 +26,7 @@ MARK = "🤖 **agentd**"
 CONFIG = Path(os.environ.get("AGENTD_CONFIG", "~/.config/agentd/config.toml")).expanduser()
 STATE_DIR = Path("~/.local/state/agentd").expanduser()
 STATUSES = ["Backlog", "Ready", "In progress", "Needs input", "In review", "Done"]
+PARKED = {"review": "In review", "waiting": "Needs input"}  # task phase -> card status
 
 # Always denied, on top of the per-repo lists: the daemon pushes, never the agent,
 # and agents must not touch services running from the source checkouts.
@@ -212,6 +213,11 @@ class Daemon:
                     self.launch(key, repo, c, it["id"], fb)
             elif status == "Done" and t and t["phase"] != "done":
                 self.cleanup(t)
+            elif status == "In progress" and t and t["phase"] in PARKED:
+                # Nothing is running, so something else moved the card (e.g. GitHub's
+                # "Pull request linked to issue" workflow). Put it back.
+                log.info("restoring %s to %s", key, PARKED[t["phase"]])
+                self.board.set_status(it["id"], PARKED[t["phase"]])
 
     def launch(self, key, repo, issue, item_id, feedback):
         log.info("launching %s (%s)", key, "resume" if feedback is not None else "new")
