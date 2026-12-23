@@ -80,9 +80,32 @@ class Board:
         if missing:
             raise SystemExit(f"Status field is missing options: {missing}")
 
+    # `gh project item-list` serves a stale Status for a while after an edit, which
+    # would relaunch finished cards, so read the field through GraphQL instead.
+    ITEMS_QUERY = """query($owner: String!, $number: Int!, $cursor: String) {
+      user(login: $owner) { projectV2(number: $number) { items(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id
+          fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+          content { __typename ... on Issue { number title body repository { nameWithOwner } } } } } } } }"""
+
     def items(self):
-        out = gh_json("project", "item-list", self.number, "--owner", self.owner, "--format", "json", "--limit", "500")
-        return out["items"]
+        items, cursor = [], None
+        while True:
+            args = ["api", "graphql", "-f", f"query={self.ITEMS_QUERY}", "-f", f"owner={self.owner}",
+                    "-F", f"number={self.number}"]
+            if cursor:
+                args += ["-f", f"cursor={cursor}"]
+            page = gh_json(*args)["data"]["user"]["projectV2"]["items"]
+            for n in page["nodes"]:
+                c = n.get("content") or {}
+                items.append({"id": n["id"], "status": (n.get("fieldValueByName") or {}).get("name"),
+                              "content": {"type": c.get("__typename"), "number": c.get("number"),
+                                          "title": c.get("title"), "body": c.get("body"),
+                                          "repository": (c.get("repository") or {}).get("nameWithOwner", "")}})
+            if not page["pageInfo"]["hasNextPage"]:
+                return items
+            cursor = page["pageInfo"]["endCursor"]
 
     def set_status(self, item_id, status):
         sh(["gh", "project", "item-edit", "--id", item_id, "--project-id", self.project_id,
