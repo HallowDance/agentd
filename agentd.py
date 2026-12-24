@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""agentd: GitHub Projects board -> headless Claude Code agents -> pull requests.
+"""agentd: GitHub Projects board -> headless Claude Code (or Codex) agents -> pull requests.
+
+`agents` in the config lists the agents in order of preference. When one hits its usage limit the
+next one takes over the task in the same worktree, and new tasks go to it until the limit resets.
 
 Card flow (Status field):
   Ready        -> daemon picks it up (fresh task, or resume with new feedback)
@@ -23,8 +26,9 @@ import threading
 import time
 import tomllib
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 MARK = "🤖 **agentd**"
 CONFIG = Path(os.environ.get("AGENTD_CONFIG", "~/.config/agentd/config.toml")).expanduser()
@@ -35,12 +39,15 @@ PARKED = {"review": "In review", "waiting": "Needs input"}  # task phase -> card
 # Always denied, on top of the per-repo lists: the daemon pushes, never the agent,
 # and agents must not touch services running from the source checkouts.
 BASE_DISALLOWED = ["Bash(git push:*)", "Bash(systemctl:*)", "Bash(sudo:*)"]
+AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
+# Error text an agent prints when its plan's usage runs out (as opposed to a real failure).
+LIMIT_RE = re.compile(r"hit your [\w ]*limit|usage limit|limit reached|rate.?limit|quota", re.I)
 
 SYSTEM_PROMPT = """\
 You are an autonomous developer working on GitHub issue {repo}#{number}, unattended.
 You are in a git worktree on branch {branch}. Nobody is watching the terminal.
 
-- Read CLAUDE.md / README first and follow the repo's conventions.
+- Read AGENTS.md / CLAUDE.md / README first and follow the repo's conventions.
 - If the issue is ambiguous, or a decision is genuinely the owner's, stop and ask instead of guessing.
 - Commit your work on the current branch with clear messages. Do not add Co-Authored-By trailers.
 - Do not push, switch branches, touch other checkouts, or restart services. The daemon pushes and opens the PR.
@@ -51,7 +58,51 @@ DONE: <PR description in markdown: what changed, how you verified it, what the r
 NEEDS_INPUT: <numbered questions for the owner>
 """
 
+HANDOFF = """\
+Another agent started this task in this worktree and stopped part-way because it ran out of usage.
+Check `git status`, `git diff` and `git log origin/{base}..HEAD` to see what it did, then finish the task."""
+
 log = logging.getLogger("agentd")
+
+
+class LimitHit(Exception):
+    """The agent's plan is out of usage until `until`."""
+
+    def __init__(self, msg, until):
+        super().__init__(msg)
+        self.until = until
+
+
+def reset_time(msg, cooldown_minutes):
+    """When a usage limit lifts, from the agent's error text; `cooldown_minutes` from now if unknown.
+
+    Claude: "... resets 1:50am (Europe/Sofia)" (or "resets Dec 27, 1:50am (...)", or "...|<epoch>").
+    Codex: "... try again in 2 days 3 hours 5 minutes" (or "try again at 3:05 PM").
+    """
+    now = utcnow()
+    if m := re.search(r"\|(\d{10})\b", msg):
+        return datetime.fromtimestamp(int(m[1]), timezone.utc)
+    if m := re.search(r"try again in ((?:\s*\d+\s*(?:days?|hours?|minutes?|mins?)[ ,and]*)+)", msg, re.I):
+        n = {u[0]: int(v) for v, u in re.findall(r"(\d+)\s*(day|hour|min)", m[1], re.I)}
+        return now + timedelta(days=n.get("d", 0), hours=n.get("h", 0), minutes=n.get("m", 0) + 1)
+    if m := re.search(r"(?:resets|try again at)\s+(?:([A-Z][a-z]{2}) (\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)"
+                      r"(?:\s*\(([^)]+)\))?", msg, re.I):
+        mon, day, hh, mm, ampm, tz = m.groups()
+        try:
+            zone = ZoneInfo(tz) if tz else datetime.now().astimezone().tzinfo
+        except Exception:
+            zone = datetime.now().astimezone().tzinfo
+        local = now.astimezone(zone)
+        hour = int(hh) % 12 + (12 if ampm.lower() == "pm" else 0)
+        at = local.replace(hour=hour, minute=int(mm or 0), second=0, microsecond=0)
+        if mon:
+            at = at.replace(month=datetime.strptime(mon, "%b").month, day=int(day))
+            if at < local:
+                at = at.replace(year=at.year + 1)
+        elif at < local:
+            at += timedelta(days=1)
+        return at.astimezone(timezone.utc)
+    return now + timedelta(minutes=cooldown_minutes)
 
 
 def sh(args, cwd=None, check=True):
@@ -144,6 +195,11 @@ class Daemon:
             key text primary key, repo text, number int, item_id text, title text,
             branch text, worktree text, base text, session text, pr int,
             phase text, since text)""")
+        try:  # databases from before the Codex fallback
+            self.db.execute("alter table tasks add column agent text")
+        except sqlite3.OperationalError:
+            pass
+        self.db.execute("create table if not exists limits(agent text primary key, until text)")
         self.lock = threading.Lock()
         self.running = {}
 
@@ -161,6 +217,36 @@ class Daemon:
             self.db.execute(f"insert into tasks(key, {cols}) values(?, {marks}) "
                             f"on conflict(key) do update set {updates}", (key, *kw.values()))
             self.db.commit()
+
+    def limited_until(self, agent):
+        """When `agent`'s usage limit lifts, or None if it has usage left."""
+        with self.lock:
+            row = self.db.execute("select until from limits where agent=?", (agent,)).fetchone()
+        until = row and parse_ts(row["until"])
+        return until if until and until > utcnow() else None
+
+    def set_limit(self, agent, until):
+        with self.lock:
+            self.db.execute("insert into limits(agent, until) values(?, ?) on conflict(agent) do update "
+                            "set until=excluded.until", (agent, until.isoformat()))
+            self.db.commit()
+
+    def opt(self, rc, name, default=None):
+        """A per-repo setting, falling back to the top-level one."""
+        return rc.get(name, self.cfg.get(name, default))
+
+    def agents(self, repo):
+        return [a for a in self.opt(self.repo_conf(repo), "agents", ["claude"]) if a in AGENT_NAMES]
+
+    def pick(self, repo, prefer=None):
+        """The agent to run on `repo`: `prefer` if it has usage left, else the first one that has; None if none has."""
+        free = [a for a in self.agents(repo) if not self.limited_until(a)]
+        return prefer if prefer in free else next(iter(free), None)
+
+    @staticmethod
+    def session_agent(t):
+        """The agent whose session the task can resume (rows from before the fallback are Claude's)."""
+        return (t["agent"] or "claude") if t and t["session"] else None
 
     def recover(self):
         """Tasks that were running when the daemon died get parked for the owner."""
@@ -230,11 +316,13 @@ class Daemon:
                     self.cleanup(t)
                 continue
             if status == "Ready" and not full:
+                if not self.pick(repo, self.session_agent(t)):
+                    continue  # every agent is out of usage: the card waits in Ready
                 fb = self.feedback(t) if t and t["session"] else None
                 self.launch(key, repo, c, it["id"], fb)
             elif status == "Needs input" and t and t["session"] and not full:
                 fb = self.feedback(t)
-                if fb:
+                if fb and self.pick(repo, self.session_agent(t)):
                     self.launch(key, repo, c, it["id"], fb)
             elif status == "Done" and t and t["phase"] != "done":
                 self.cleanup(t)
@@ -341,16 +429,44 @@ class Daemon:
         try:
             self.board.set_status(item_id, "In progress")
             t = self.get(key)
-            if t and t["session"] and Path(t["worktree"]).exists():
+            prev_since = t["since"] if t else None
+            agent = self.pick(repo, self.session_agent(t))
+            if agent is None:  # another job used up the last agent since the tick checked
+                self.board.set_status(item_id, "Ready")
+                return
+            resumable =t and t["session"] and t["worktree"] and Path(t["worktree"]).exists()
+            if resumable and agent == self.session_agent(t):
                 self.put(key, item_id=item_id, phase="running")
+                session = t["session"]
                 prompt = ("New feedback from the owner:\n\n" + feedback) if feedback else \
                     "The owner moved the card back to Ready without new comments. Re-check your work and finish."
+            elif resumable:  # the session's agent is out of usage: another one takes over the worktree
+                self.put(key, item_id=item_id, phase="running")
+                session, prompt = None, self.fresh_prompt(issue, t, feedback)
             else:
                 t = self.prepare(key, repo, issue, item_id)
-                prompt = f"# {issue['title']}\n\n{issue.get('body') or '(no description)'}"
+                session, prompt = None, self.fresh_prompt(issue, t, feedback)
             self.put(key, since=started)
-            result, session = self.run_claude(t, prompt)
-            self.put(key, session=session)
+            while True:
+                try:
+                    result, session = self.run_agent(agent, self.get(key), prompt, session)
+                    break
+                except LimitHit as e:
+                    self.set_limit(agent, e.until)
+                    log.warning("%s: %s is out of usage until %s: %s", key, agent, e.until, e)
+                    name, nxt = AGENT_NAMES[agent], self.pick(repo)
+                    if nxt is None:
+                        soonest = min(filter(None, map(self.limited_until, self.agents(repo))))
+                        self.comment(repo, n, f"{name} is out of usage ({e}). No other agent has usage left, so the "
+                                     f"card is back in **Ready** and continues on its own after {self.when(soonest)}.")
+                        self.board.set_status(item_id, "Ready")
+                        self.put(key, phase="waiting", since=prev_since or started)  # keep the feedback unread
+                        self.notify(f"{key} waiting for usage")
+                        return
+                    self.comment(repo, n, f"{name} is out of usage until {self.when(e.until)}. "
+                                 f"{AGENT_NAMES[nxt]} continues in the same worktree.")
+                    agent, session, prompt = nxt, None, self.fresh_prompt(issue, self.get(key), feedback)
+            self.put(key, session=session, agent=agent)
             self.handle(self.get(key), result)
         except Exception as e:
             log.exception("%s failed", key)
@@ -364,7 +480,26 @@ class Daemon:
         finally:
             self.running.pop(key, None)
 
-    def run_claude(self, t, prompt):
+    @staticmethod
+    def when(at):
+        return at.astimezone().strftime("%b %d %H:%M %Z")
+
+    def fresh_prompt(self, issue, t, feedback):
+        """The prompt for a new session; it says so when the worktree already holds another agent's work."""
+        prompt = f"# {issue['title']}\n\n{issue.get('body') or '(no description)'}"
+        wt = t["worktree"]
+        if sh(["git", "status", "--porcelain"], cwd=wt).strip() or \
+                int(sh(["git", "rev-list", "--count", f"origin/{t['base']}..HEAD"], cwd=wt).strip()):
+            prompt += "\n\n" + HANDOFF.format(base=t["base"])
+        if feedback:
+            prompt += "\n\nFeedback from the owner:\n\n" + feedback
+        return prompt
+
+    def run_agent(self, agent, t, prompt, session):
+        """Run one agent turn -> (final message, session id). Raises LimitHit when the agent is out of usage."""
+        return (self.run_codex if agent == "codex" else self.run_claude)(t, prompt, session)
+
+    def run_claude(self, t, prompt, session):
         rc = self.repo_conf(t["repo"])
         settings = {"disableAllHooks": True, "includeCoAuthoredBy": False}
         args = ["claude", "-p", prompt, "--output-format", "json",
@@ -376,8 +511,8 @@ class Daemon:
             args += ["--allowedTools", *rc["allowed_tools"]]
         if model := rc.get("model", self.cfg.get("model")):
             args += ["--model", model]
-        if t["session"]:
-            args += ["--resume", t["session"]]
+        if session:
+            args += ["--resume", session]
         else:
             args += ["--session-id", str(uuid.uuid4())]
         timeout = 60 * rc.get("timeout_minutes", self.cfg.get("timeout_minutes", 60))
@@ -386,10 +521,61 @@ class Daemon:
         try:
             out = json.loads(r.stdout)
         except json.JSONDecodeError:
-            raise RuntimeError(f"claude exited {r.returncode}: {(r.stderr or r.stdout).strip()[-1500:]}")
+            msg = (r.stderr or r.stdout).strip()
+            self.check_limit(msg)
+            raise RuntimeError(f"claude exited {r.returncode}: {msg[-1500:]}")
         if out.get("is_error"):
+            self.check_limit(str(out.get("result")))
             raise RuntimeError(f"claude error: {str(out.get('result'))[-1500:]}")
         return (out.get("result") or "").strip(), out["session_id"]
+
+    def check_limit(self, msg):
+        if LIMIT_RE.search(msg):
+            raise LimitHit(msg.strip()[-500:], reset_time(msg, self.cfg.get("limit_cooldown_minutes", 60)))
+
+    def run_codex(self, t, prompt, session):
+        """`codex exec` in a workspace-write sandbox: it can write only the worktree, the repo's .git and
+        `codex_writable_roots`. It runs without the user's exec-policy rules, whose "allow" entries
+        would let commands skip the sandbox."""
+        rc = self.repo_conf(t["repo"])
+        git_dir = sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=t["worktree"]).strip()
+        roots = [git_dir, *(os.path.expanduser(p) for p in self.opt(rc, "codex_writable_roots", []))]
+        net = "true" if self.opt(rc, "codex_network", True) else "false"
+        last = STATE_DIR / f"codex-{re.sub(r'[^A-Za-z0-9]+', '-', t['key'])}.txt"
+        flags = ["--json", "--ignore-rules", "-o", str(last),
+                 "-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"',
+                 "-c", f"sandbox_workspace_write.network_access={net}",
+                 "-c", f"sandbox_workspace_write.writable_roots={json.dumps(roots)}"]
+        if model := self.opt(rc, "codex_model"):
+            flags += ["-m", model]
+        if session:
+            args = ["codex", "exec", "resume", *flags, session, "-"]
+        else:
+            args = ["codex", "exec", *flags, "-"]
+            prompt = SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"]) + "\n\n" + prompt
+        last.unlink(missing_ok=True)
+        timeout = 60 * self.opt(rc, "timeout_minutes", 60)
+        r = subprocess.run(args, cwd=t["worktree"], input=prompt, capture_output=True, text=True, timeout=timeout)
+        thread, errors, completed = session, [], False
+        for line in r.stdout.splitlines():
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            kind = ev.get("type")
+            if kind == "thread.started":
+                thread = ev["thread_id"]
+            elif kind == "turn.completed":
+                completed = True
+            elif kind == "error":
+                errors.append(ev.get("message") or "")
+            elif kind == "turn.failed":
+                errors.append((ev.get("error") or {}).get("message") or "")
+        if r.returncode or not completed:  # errors a turn recovered from (retries) don't count
+            msg = "\n".join(dict.fromkeys(filter(None, errors))) or r.stderr.strip()
+            self.check_limit(msg)
+            raise RuntimeError(f"codex exited {r.returncode}: {msg[-1500:]}")
+        return (last.read_text().strip() if last.exists() else ""), thread
 
     def handle(self, t, result):
         key, repo, n = t["key"], t["repo"], t["number"]
@@ -451,8 +637,14 @@ def main():
     cfg = tomllib.loads(CONFIG.read_text())
     if a.cmd == "status":
         db = sqlite3.connect(STATE_DIR / "agentd.db")
-        for row in db.execute("select key, phase, pr, branch from tasks order by key"):
+        cols = {r[1] for r in db.execute("pragma table_info(tasks)")}
+        agent = "agent" if "agent" in cols else "null"
+        for row in db.execute(f"select key, phase, pr, branch, {agent} from tasks order by key"):
             print(*row, sep="\t")
+        if db.execute("select 1 from sqlite_master where name='limits'").fetchone():
+            for agent, until in db.execute("select agent, until from limits"):
+                if parse_ts(until) > utcnow():
+                    print(f"{agent} out of usage until {Daemon.when(parse_ts(until))}")
         return
     d = Daemon(cfg)
     if a.cmd == "once":
