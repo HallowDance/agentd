@@ -481,7 +481,7 @@ class Daemon:
                                  f"{AGENT_NAMES[nxt]} continues in the same worktree.")
                     agent, session, prompt = nxt, None, self.fresh_prompt(issue, self.get(key), feedback)
             self.put(key, session=session, agent=agent)
-            self.handle(self.get(key), result)
+            self.handle(self.get(key), result, issue_feedback="[issue comment]" in (feedback or ""))
         except Exception as e:
             log.exception("%s failed", key)
             try:
@@ -591,7 +591,9 @@ class Daemon:
             raise RuntimeError(f"codex exited {r.returncode}: {msg[-1500:]}")
         return (last.read_text().strip() if last.exists() else ""), thread
 
-    def handle(self, t, result):
+    def handle(self, t, result, issue_feedback=False):
+        """Act on the agent's verdict. A DONE reply to an existing PR goes on the PR; when the owner wrote
+        on the issue this round, the issue gets a link to it, so the answer shows up where they asked."""
         key, repo, n = t["key"], t["repo"], t["number"]
         if result.startswith("DONE:"):
             summary = result.removeprefix("DONE:").strip()
@@ -602,7 +604,9 @@ class Daemon:
             sh(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
                 "push", "-u", "--force-with-lease", "origin", t["branch"]], cwd=t["worktree"])
             if t["pr"]:
-                sh(["gh", "pr", "comment", str(t["pr"]), "-R", repo, "--body", f"{MARK}\n\n{summary}"])
+                url = sh(["gh", "pr", "comment", str(t["pr"]), "-R", repo, "--body", f"{MARK}\n\n{summary}"]).strip()
+                if issue_feedback:
+                    self.comment(repo, n, f"Replied on PR #{t['pr']}: {url or 'see the PR'}")
             else:
                 url = sh(["gh", "pr", "create", "-R", repo, "--head", t["branch"], "--base", t["base"],
                           "--title", t["title"], "--body", f"Closes #{n}\n\n{summary}\n\n---\n{MARK}"]).strip()
