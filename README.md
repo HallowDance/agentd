@@ -14,8 +14,16 @@ One user-level GitHub Project holds cards from any repo. Its `Status` field must
 | Ready | Go: start a new task, or resume with your new comments |
 | In progress | An agent is running (set by the daemon) |
 | Needs input | The agent asked questions on the issue. Reply there and it resumes on its own |
-| In review | PR open. Comment on the PR, then move the card to Ready to iterate |
+| In review | PR open. Comment on the PR or the issue and the agent resumes on its own (see below) |
 | Done | Merge the PR; the daemon removes the worktree |
+
+### Review rounds
+
+Comments, change requests and inline comments you leave on an open PR (or on its issue) resume the agent without
+moving the card. agentd waits until you have posted nothing new for `review_settle_minutes` (default 5), so a batch of
+comments goes to the agent as one round. Approvals alone don't trigger a round, and nothing happens once the PR is
+merged or closed. Set `review_auto_resume = false` to go back to moving the card to **Ready** by hand (that still works).
+Comments posted under your account by other tools (e.g. your own Claude sessions using `gh`) count as yours.
 
 ### Epics
 

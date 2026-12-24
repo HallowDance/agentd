@@ -8,7 +8,7 @@ Card flow (Status field):
   Ready        -> daemon picks it up (fresh task, or resume with new feedback)
   In progress  -> agent running in a worktree on branch agent/<n>-<slug>
   Needs input  -> agent asked questions on the issue; your reply resumes it
-  In review    -> PR open; comment on it, then move the card to Ready to iterate
+  In review    -> PR open; comment on it and the agent resumes once you've been quiet a few minutes
   Done         -> worktree removed
 
 An issue with sub-issues is an Epic and gets no agent of its own. Ready moves it to In progress and
@@ -267,27 +267,38 @@ class Daemon:
         if cmd:
             subprocess.run([*cmd, msg], capture_output=True)
 
-    def feedback(self, t):
-        """Owner comments on the issue and PR posted since the agent's last run."""
+    def feedback(self, t, review=False):
+        """Owner comments on the issue and PR posted since the agent's last run.
+
+        With `review`, for a card waiting In review: "" unless the PR is still open, something other than an
+        approval came in, and the owner has been quiet for `review_settle_minutes`, so a batch of comments
+        goes to the agent as one round."""
         since = parse_ts(t["since"])
         found = []
 
-        def add(login, ts, body, where):
+        def add(login, ts, body, where, trigger=True):
             if login == self.owner and MARK not in (body or "") and body and parse_ts(ts) > since:
-                found.append((ts, f"[{where}]\n{body.strip()}"))
+                found.append((ts, f"[{where}]\n{body.strip()}", trigger))
 
         repo, n = t["repo"], t["number"]
         for c in gh_json("issue", "view", str(n), "-R", repo, "--json", "comments")["comments"]:
             add(c["author"]["login"], c["createdAt"], c["body"], "issue comment")
         if t["pr"]:
-            pr = gh_json("pr", "view", str(t["pr"]), "-R", repo, "--json", "comments,reviews")
+            pr = gh_json("pr", "view", str(t["pr"]), "-R", repo, "--json", "comments,reviews,state")
+            if review and pr["state"] != "OPEN":
+                return ""
             for c in pr["comments"]:
                 add(c["author"]["login"], c["createdAt"], c["body"], "PR comment")
             for r in pr["reviews"]:
-                add(r["author"]["login"], r["submittedAt"], r["body"], f"PR review ({r['state']})")
+                add(r["author"]["login"], r["submittedAt"], r["body"], f"PR review ({r['state']})",
+                    trigger=r["state"] != "APPROVED")
             for c in gh_json("api", f"repos/{repo}/pulls/{t['pr']}/comments", "--paginate"):
                 add(c["user"]["login"], c["created_at"], c["body"], f"PR inline comment on {c['path']}:{c.get('line')}")
-        return "\n\n".join(body for _, body in sorted(found))
+        if review:
+            settle = timedelta(minutes=self.cfg.get("review_settle_minutes", 5))
+            if not any(trig for *_, trig in found) or max(parse_ts(ts) for ts, *_ in found) > utcnow() - settle:
+                return ""
+        return "\n\n".join(body for _, body, _ in sorted(found))
 
     # --- loop ----------------------------------------------------------------
 
@@ -322,6 +333,11 @@ class Daemon:
                 self.launch(key, repo, c, it["id"], fb)
             elif status == "Needs input" and t and t["session"] and not full:
                 fb = self.feedback(t)
+                if fb and self.pick(repo, self.session_agent(t)):
+                    self.launch(key, repo, c, it["id"], fb)
+            elif status == "In review" and t and t["phase"] == "review" and t["session"] and not full \
+                    and self.cfg.get("review_auto_resume", True):
+                fb = self.feedback(t, review=True)  # new comments on an open PR: no need to move the card
                 if fb and self.pick(repo, self.session_agent(t)):
                     self.launch(key, repo, c, it["id"], fb)
             elif status == "Done" and t and t["phase"] != "done":
