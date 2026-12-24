@@ -50,6 +50,8 @@ You are in a git worktree on branch {branch}. Nobody is watching the terminal.
 - Read AGENTS.md / CLAUDE.md / README first and follow the repo's conventions.
 - If the issue is ambiguous, or a decision is genuinely the owner's, stop and ask instead of guessing.
 - Commit your work on the current branch with clear messages. Do not add Co-Authored-By trailers.
+- Keep the branch linear on top of origin/{base}. To pick up newer {base}: `git fetch origin {base} && git rebase origin/{base}`.
+  Never merge {base} into the branch, and don't re-create commits that are already on {base}.
 - Do not push, switch branches, touch other checkouts, or restart services. The daemon pushes and opens the PR.
 - Run the project's build/tests when they exist and say what you ran.
 
@@ -61,6 +63,12 @@ NEEDS_INPUT: <numbered questions for the owner>
 HANDOFF = """\
 Another agent started this task in this worktree and stopped part-way because it ran out of usage.
 Check `git status`, `git diff` and `git log origin/{base}..HEAD` to see what it did, then finish the task."""
+
+REBASE = """\
+Before I push, the branch must sit on top of the latest origin/{base}, but `git rebase origin/{base}` stops on
+conflicts ({base} moved on since you started). Run `git fetch origin {base} && git rebase origin/{base}`, resolve each
+conflict keeping the intent of both sides, `git rebase --continue`, re-run the project's checks, then end with DONE:
+as before. Don't merge {base} into the branch."""
 
 log = logging.getLogger("agentd")
 
@@ -481,6 +489,13 @@ class Daemon:
                                  f"{AGENT_NAMES[nxt]} continues in the same worktree.")
                     agent, session, prompt = nxt, None, self.fresh_prompt(issue, self.get(key), feedback)
             self.put(key, session=session, agent=agent)
+            if result.startswith("DONE:") and not self.rebase(self.get(key)):
+                # One turn for the agent to resolve the conflicts itself.
+                result, session = self.run_agent(agent, self.get(key), REBASE.format(base=self.get(key)["base"]), session)
+                self.put(key, session=session)
+                if result.startswith("DONE:") and not self.rebase(self.get(key)):
+                    return self.park(self.get(key), f"My branch conflicts with `{self.get(key)['base']}` and I could "
+                                     "not rebase it cleanly. Move the card to **Ready** and I'll try again.")
             self.handle(self.get(key), result, issue_feedback="[issue comment]" in (feedback or ""))
         except Exception as e:
             log.exception("%s failed", key)
@@ -519,7 +534,7 @@ class Daemon:
         args = ["claude", "-p", prompt, "--output-format", "json",
                 "--permission-mode", rc.get("permission_mode", self.cfg.get("permission_mode", "auto")),
                 "--settings", json.dumps(settings),
-                "--append-system-prompt", SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"]),
+                "--append-system-prompt", SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"]),
                 "--disallowedTools", *BASE_DISALLOWED, *rc.get("disallowed_tools", [])]
         if rc.get("allowed_tools"):
             args += ["--allowedTools", *rc["allowed_tools"]]
@@ -566,7 +581,7 @@ class Daemon:
             args = ["codex", "exec", "resume", *flags, session, "-"]
         else:
             args = ["codex", "exec", *flags, "-"]
-            prompt = SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"]) + "\n\n" + prompt
+            prompt = SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"]) + "\n\n" + prompt
         last.unlink(missing_ok=True)
         timeout = 60 * self.opt(rc, "timeout_minutes", 60)
         r = subprocess.run(args, cwd=t["worktree"], input=prompt, capture_output=True, text=True, timeout=timeout)
@@ -590,6 +605,24 @@ class Daemon:
             self.check_limit(msg)
             raise RuntimeError(f"codex exited {r.returncode}: {msg[-1500:]}")
         return (last.read_text().strip() if last.exists() else ""), thread
+
+    def rebase(self, t):
+        """Put the branch on top of the latest origin/<base>; rebasing also drops merge commits and commits
+        already upstream. False (rebase aborted) on conflicts."""
+        wt, base = t["worktree"], t["base"]
+        sh(["git", "fetch", "origin", base], cwd=wt)
+        merges = sh(["git", "rev-list", "--merges", f"origin/{base}..HEAD"], cwd=wt).strip()
+        on_top = subprocess.run(["git", "merge-base", "--is-ancestor", f"origin/{base}", "HEAD"], cwd=wt).returncode == 0
+        if on_top and not merges:
+            return True
+        r = subprocess.run(["git", "-c", "core.editor=true", "rebase", "--autostash", f"origin/{base}"],
+                           cwd=wt, capture_output=True, text=True)
+        if r.returncode:
+            subprocess.run(["git", "rebase", "--abort"], cwd=wt, capture_output=True)
+            log.warning("%s: rebase onto origin/%s failed: %s", t["key"], base, (r.stdout + r.stderr).strip()[-500:])
+            return False
+        log.info("%s: rebased onto origin/%s", t["key"], base)
+        return True
 
     def handle(self, t, result, issue_feedback=False):
         """Act on the agent's verdict. A DONE reply to an existing PR goes on the PR; when the owner wrote
