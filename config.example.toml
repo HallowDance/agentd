@@ -14,6 +14,8 @@ permission_mode = "auto"      # classifier-approved tool use; "acceptEdits" is s
 # codex_writable_roots = []       # extra writable dirs for Codex, e.g. ["~/.cargo"] to fetch new crates
 worktree_root = "~/agents/worktrees"
 notify_cmd = ["notify-send", "agentd"]   # [] disables desktop notifications
+# review_auto_resume = true      # owner comments on an open PR resume the agent without moving the card
+# review_settle_minutes = 5      # ...once the owner has been quiet this long
 
 # search_roots = ["~"]           # where to look for local clones of the board's repos
 # clone_root = "~/agents/repos"  # repos with no local clone are cloned here
