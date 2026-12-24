@@ -434,7 +434,7 @@ class Daemon:
             if agent is None:  # another job used up the last agent since the tick checked
                 self.board.set_status(item_id, "Ready")
                 return
-            resumable =t and t["session"] and t["worktree"] and Path(t["worktree"]).exists()
+            resumable = t and t["session"] and t["worktree"] and Path(t["worktree"]).exists()
             if resumable and agent == self.session_agent(t):
                 self.put(key, item_id=item_id, phase="running")
                 session = t["session"]

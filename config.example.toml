@@ -7,6 +7,11 @@ max_parallel = 2
 timeout_minutes = 60
 permission_mode = "auto"      # classifier-approved tool use; "acceptEdits" is stricter
 # model = "opus"
+# agents = ["claude", "codex"]   # order of preference; the next one takes over when one runs out of usage
+# limit_cooldown_minutes = 60     # wait this long when an agent's reset time can't be read
+# codex_model = "gpt-5.4"         # default: your ~/.codex/config.toml
+# codex_network = true            # network inside the Codex sandbox
+# codex_writable_roots = []       # extra writable dirs for Codex, e.g. ["~/.cargo"] to fetch new crates
 worktree_root = "~/agents/worktrees"
 notify_cmd = ["notify-send", "agentd"]   # [] disables desktop notifications
 
@@ -22,5 +27,5 @@ path = "~/src/some-repo"
 path = "~/src/another-repo"
 setup = "ln -s ~/src/another-repo/.venv .venv"   # runs once in each new worktree
 # base = "main"                                  # default: origin's HEAD branch
-# Per-repo overrides: model, permission_mode, timeout_minutes,
+# Per-repo overrides: model, permission_mode, timeout_minutes, agents, codex_*,
 # allowed_tools = ["Bash(make test:*)"], disallowed_tools = ["Bash(rm:*)"]
