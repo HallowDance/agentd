@@ -7,6 +7,10 @@ Card flow (Status field):
   Needs input  -> agent asked questions on the issue; your reply resumes it
   In review    -> PR open; comment on it, then move the card to Ready to iterate
   Done         -> worktree removed
+
+An issue with sub-issues is an Epic and gets no agent of its own. Ready moves it to In progress and
+releases its open sub-issues one at a time, in the Epic's order: the next goes to Ready once the one
+before it is closed. With all of them closed the Epic goes to Done.
 """
 import argparse
 import json
@@ -88,7 +92,8 @@ class Board:
         pageInfo { hasNextPage endCursor }
         nodes { id
           fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-          content { __typename ... on Issue { number title body repository { nameWithOwner } } } } } } } }"""
+          content { __typename ... on Issue { number title body repository { nameWithOwner }
+            subIssues(first: 50) { nodes { id number title state repository { nameWithOwner } } } } } } } } } }"""
 
     def items(self):
         items, cursor = [], None
@@ -103,10 +108,20 @@ class Board:
                 items.append({"id": n["id"], "status": (n.get("fieldValueByName") or {}).get("name"),
                               "content": {"type": c.get("__typename"), "number": c.get("number"),
                                           "title": c.get("title"), "body": c.get("body"),
-                                          "repository": (c.get("repository") or {}).get("nameWithOwner", "")}})
+                                          "repository": (c.get("repository") or {}).get("nameWithOwner", ""),
+                                          "subs": [{"id": s["id"], "number": s["number"], "title": s["title"],
+                                                    "open": s["state"] == "OPEN",
+                                                    "repository": s["repository"]["nameWithOwner"]}
+                                                   for s in ((c.get("subIssues") or {}).get("nodes") or [])]}})
             if not page["pageInfo"]["hasNextPage"]:
                 return items
             cursor = page["pageInfo"]["endCursor"]
+
+    def add(self, content_id):
+        """Put an issue on the board -> its item id."""
+        q = """mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: {projectId: $p, contentId: $c}) { item { id } } }"""
+        return gh_json("api", "graphql", "-f", f"query={q}", "-f", f"p={self.project_id}",
+                       "-f", f"c={content_id}")["data"]["addProjectV2ItemById"]["item"]["id"]
 
     def set_status(self, item_id, status):
         sh(["gh", "project", "item-edit", "--id", item_id, "--project-id", self.project_id,
@@ -198,18 +213,22 @@ class Daemon:
             self.repos = self.cfg.get("repos", {})
         except (OSError, tomllib.TOMLDecodeError):
             log.exception("config reload failed; keeping the previous one")
-        for it in self.board.items():
-            c = it.get("content") or {}
-            if c.get("type") != "Issue":
-                continue
-            repo = c.get("repository", "")
-            repo = repo if "/" in repo else f"{self.owner}/{repo}"
-            key = f"{repo}#{c['number']}"
+        items = self.board.items()
+        cards = {self.key(it["content"]): it for it in items if (it.get("content") or {}).get("type") == "Issue"}
+        for key, it in cards.items():
+            c = it["content"]
+            repo = key.split("#")[0]
             if key in self.running:
                 continue
             status, t = it.get("status"), self.get(key)
             full = len(self.running) >= self.cfg.get("max_parallel", 2)
 
+            if c["subs"]:
+                if status == "Ready" or (status == "In progress" and t and t["phase"] == "epic"):
+                    self.epic(key, repo, c, it, t, cards)
+                elif status == "Done" and t and t["phase"] != "done":
+                    self.cleanup(t)
+                continue
             if status == "Ready" and not full:
                 fb = self.feedback(t) if t and t["session"] else None
                 self.launch(key, repo, c, it["id"], fb)
@@ -224,6 +243,37 @@ class Daemon:
                 # "Pull request linked to issue" workflow). Put it back.
                 log.info("restoring %s to %s", key, PARKED[t["phase"]])
                 self.board.set_status(it["id"], PARKED[t["phase"]])
+
+    def key(self, c):
+        repo = c.get("repository", "")
+        return f"{repo if '/' in repo else f'{self.owner}/{repo}'}#{c['number']}"
+
+    def epic(self, key, repo, c, it, t, cards):
+        """Release the Epic's first open sub-issue when it is still in Backlog; Done when none is open."""
+        if it.get("status") != "In progress":
+            self.board.set_status(it["id"], "In progress")
+        if not t or t["phase"] != "epic":
+            self.put(key, repo=repo, number=c["number"], item_id=it["id"], title=c["title"], phase="epic",
+                     since=utcnow().isoformat())
+        sub = next((s for s in c["subs"] if s["open"]), None)
+        if sub is None:
+            log.info("epic %s: all sub-issues closed", key)
+            self.comment(repo, c["number"], "All sub-issues are closed. Moving the Epic to **Done**.")
+            self.board.set_status(it["id"], "Done")
+            self.put(key, phase="done")
+            self.notify(f"{key} done")
+            return
+        card = cards.get(self.key(sub))
+        if card and card.get("status") not in (None, "Backlog"):
+            return  # being worked on, waiting for the owner, or in review: the next one waits until it is closed
+        item_id = card["id"] if card else self.board.add(sub["id"])
+        self.board.set_status(item_id, "Ready")
+        if card:
+            card["status"] = "Ready"
+        ref = f"#{sub['number']}" if sub["repository"] == repo else f"{sub['repository']}#{sub['number']}"
+        log.info("epic %s: released %s", key, ref)
+        self.comment(repo, c["number"], f"Moved {ref} ({sub['title']}) to **Ready**. "
+                     "The next sub-issue follows once it is closed.")
 
     def launch(self, key, repo, issue, item_id, feedback):
         log.info("launching %s (%s)", key, "resume" if feedback is not None else "new")
@@ -372,6 +422,9 @@ class Daemon:
         self.notify(f"{t['key']} needs input")
 
     def cleanup(self, t):
+        if not t["worktree"]:  # an Epic that never had an agent
+            self.put(t["key"], phase="done")
+            return
         src = Path(self.repo_conf(t["repo"])["path"]).expanduser()
         r = subprocess.run(["git", "worktree", "remove", t["worktree"]], cwd=src, capture_output=True, text=True)
         if r.returncode and Path(t["worktree"]).exists():

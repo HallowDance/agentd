@@ -17,6 +17,17 @@ One user-level GitHub Project holds cards from any repo. Its `Status` field must
 | In review | PR open. Comment on the PR, then move the card to Ready to iterate |
 | Done | Merge the PR; the daemon removes the worktree |
 
+### Epics
+
+An issue with sub-issues is an Epic. It never gets an agent of its own. Move it to **Ready** and the daemon sets it to
+In progress and moves its first open sub-issue to Ready (adding it to the board if needed). The next sub-issue follows
+once the one before it is closed, in the order the sub-issues have on the Epic. Each release is posted as a comment on
+the Epic. When all sub-issues are closed the Epic goes to Done.
+
+To pause an Epic, move it out of In progress (e.g. to Backlog); the sub-issue already released keeps going. Move it
+back to Ready to continue. Only sub-issues in Backlog (or without a status) are released; one you already moved
+elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are read.
+
 ## How it works
 
 - Polls the board with `gh` every `poll_seconds`.
