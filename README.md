@@ -1,6 +1,6 @@
 # agentd
 
-Assign GitHub issues to Claude Code agents from a GitHub Projects board, like assigning work to developers.
+Assign GitHub issues to Claude Code (or Codex) agents from a GitHub Projects board, like assigning work to developers.
 
 You write an issue and drag its card to **Ready**. A local daemon picks it up, works in a git worktree, asks questions on the issue when it needs to, and opens a PR for review.
 
@@ -33,9 +33,28 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
 - Polls the board with `gh` every `poll_seconds`.
 - New task: creates the worktree `~/agents/worktrees/<repo>-<n>` on the branch `agent/<n>-<slug>` from `origin/<default branch>`, then runs `claude -p` headless with the issue as the prompt.
 - The agent commits locally and ends with `DONE:` or `NEEDS_INPUT:`. On `DONE:` the daemon pushes and opens (or updates) the PR with `Closes #n`.
-- The Claude session ID is stored in `~/.local/state/agentd/agentd.db`, so feedback rounds resume the same conversation.
+- The agent's session ID is stored in `~/.local/state/agentd/agentd.db`, so feedback rounds resume the same conversation.
 - Only comments by `owner` count as feedback. Daemon comments carry the `🤖 **agentd**` marker and are skipped.
 - Agents always run without user hooks and without Co-Authored-By trailers. `git push`, `systemctl` and `sudo` are denied.
+
+### Codex fallback
+
+Set `agents = ["claude", "codex"]` to keep working when Claude runs out of usage. The list is the order of preference
+(default: Claude only).
+
+- When an agent reports its usage limit, agentd notes when it resets, comments on the issue, and the next agent
+  continues in the same worktree with a fresh session. It is told another agent worked there and to check the git state.
+- New tasks go to the next agent until the limit resets. A task keeps the agent whose session it has, while that agent
+  has usage.
+- With every agent out of usage, the card goes back to **Ready** and starts on its own after the soonest reset.
+  Feedback you posted is kept for that run.
+- The reset time comes from the agent's error text; if it can't be read, agentd waits `limit_cooldown_minutes` (60).
+
+Codex runs as `codex exec --json` in the `workspace-write` sandbox with approvals off. It can write only the worktree,
+the repo's `.git` and `codex_writable_roots`, and it runs with `--ignore-rules`, because "allow" rules in
+`~/.codex/rules` let commands run outside the sandbox. The sandbox blocks `systemctl --user`, `sudo` and writes outside
+those roots. Unlike Claude's `disallowed_tools`, it can't block single commands: with `codex_network = true` (default)
+an agent could still run `git push`. Set `codex_network = false` for repos that build offline.
 
 ## Requirements
 
@@ -43,9 +62,10 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
 - `git`
 - [GitHub CLI](https://cli.github.com/) (`gh`), logged in with the `project` scope
 - [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`), logged in
+- Optional: [Codex CLI](https://github.com/openai/codex) (`codex`), logged in, for the fallback
 - Optional: `notify-send` for desktop notifications, systemd for running it as a user service
 
-agentd stores no credentials of its own. It runs `gh` and `claude`, which use their own logins.
+agentd stores no credentials of its own. It runs `gh`, `claude` and `codex`, which use their own logins.
 
 ## Setup
 
@@ -99,16 +119,16 @@ agentd stores no credentials of its own. It runs `gh` and `claude`, which use th
 | Path | Contents |
 |---|---|
 | `~/.config/agentd/config.toml` | Board, repos and limits (see `config.example.toml`) |
-| `~/.local/state/agentd/agentd.db` | Task state and Claude session IDs (SQLite) |
+| `~/.local/state/agentd/agentd.db` | Task state, session IDs and usage-limit reset times (SQLite) |
 | `worktree_root` (default `~/agents/worktrees`) | One git worktree per issue |
 
 ## Safety
 
-Agents run unattended with `permission_mode` (default `auto`) and your local credentials: your git config, your `gh` login, your Claude account. Treat every card as code you are about to run.
+Agents run unattended with `permission_mode` (default `auto`) and your local credentials: your git config, your `gh` login, your Claude (and Codex) account. Treat every card as code you are about to run.
 
 - Put only issues you wrote on the board. An issue body on a public repo written by someone else is an untrusted prompt.
 - Only comments by `owner` are passed to the agent as feedback. Comments by anyone else are ignored.
-- `git push`, `systemctl` and `sudo` are always denied. Tighten things further per repo with `disallowed_tools`, or use `permission_mode = "acceptEdits"`.
+- `git push`, `systemctl` and `sudo` are always denied for Claude (Codex: see [Codex fallback](#codex-fallback)). Tighten things further per repo with `disallowed_tools`, or use `permission_mode = "acceptEdits"`.
 - The `setup` command from the config runs through `bash` in every new worktree.
 
 Built with Claude Code. Released under the [MIT License](LICENSE).
