@@ -16,6 +16,7 @@ releases its open sub-issues one at a time, in the Epic's order: the next goes t
 before it is closed. With all of them closed the Epic goes to Done.
 """
 import argparse
+import fnmatch
 import html
 import json
 import logging
@@ -160,6 +161,94 @@ TOOLS = [{"name": "fetch_base",
                          "Use this instead of `git fetch`: fetches of one clone are serialized, and calls that overlap "
                          "share one fetch.",
           "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}}]
+_GLOBS = {"type": "array", "items": {"type": "string"},
+          "description": "Paths or fnmatch globs relative to the repo root, e.g. \"src/x/*\" (`*` also matches `/`)"}
+TOOLS += [
+    {"name": "peers",
+     "description": "List the other agents' active tasks on this repo: issue, branch, phase, the paths they claimed and "
+                    "the files they changed. With `paths`, only peers whose changed or claimed files match. Call it "
+                    "before editing files other tasks may touch.",
+     "inputSchema": {"type": "object", "properties": {"paths": _GLOBS}, "additionalProperties": False}},
+    {"name": "claim",
+     "description": "Take an advisory lease on paths you are about to edit, so other agents can steer clear. It always "
+                    "succeeds and returns the overlapping claims other tasks hold: pick other files or keep your edits "
+                    "there small. Claims expire after `ttl_minutes` and are dropped when your turn ends.",
+     "inputSchema": {"type": "object", "properties": {
+         "paths": _GLOBS, "reason": {"type": "string", "description": "What you are doing there"},
+         "ttl_minutes": {"type": "number", "default": 30}}, "required": ["paths", "reason"],
+         "additionalProperties": False}},
+    {"name": "release",
+     "description": "Drop your claims on `paths` (exactly as claimed), or all of them without `paths`.",
+     "inputSchema": {"type": "object", "properties": {"paths": _GLOBS}, "additionalProperties": False}},
+    {"name": "note",
+     "description": "Post a note on this repo's board for the other agents, e.g. \"renaming QuestDef.stage -> step in "
+                    "content/quests/*.json\". At most 1000 characters and 30 notes per hour. Nobody replies "
+                    "live: agents read the board with `notes`.",
+     "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "paths": _GLOBS},
+                     "required": ["text"], "additionalProperties": False}},
+    {"name": "notes",
+     "description": "Read this repo's notes, newest first: up to 20 after `since_id`. Pass the returned `cursor` as "
+                    "`since_id` for the next page (while `more` is true) or to see only new notes later. With `paths`, "
+                    "only notes about matching paths, plus notes about the whole repo.",
+     "inputSchema": {"type": "object", "properties": {"since_id": {"type": "integer"}, "paths": _GLOBS},
+                     "additionalProperties": False}},
+]
+LIVE = "phase not in ('done', 'epic') and worktree is not null"  # tasks that have (or had) an agent in a worktree
+
+
+def open_db(path):
+    """The state database: tasks, usage limits, and the coordination tables (claims, notes, task_files)."""
+    db = sqlite3.connect(path, check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    db.execute("""create table if not exists tasks(
+        key text primary key, repo text, number int, item_id text, title text,
+        branch text, worktree text, base text, session text, pr int,
+        phase text, since text)""")
+    # databases from before the Codex fallback / the Model field / the coordination channel
+    for col, kind in (("agent", "text"), ("model", "text"), ("files_at", "real"), ("done_at", "text")):
+        try:
+            db.execute(f"alter table tasks add column {col} {kind}")
+        except sqlite3.OperationalError:
+            pass
+    db.executescript("""
+        create table if not exists limits(agent text primary key, until text);
+        create table if not exists claims(id integer primary key, repo text, key text, glob text, reason text,
+                                          expires real);
+        create index if not exists claims_repo on claims(repo, expires);
+        create index if not exists claims_key on claims(key);
+        create table if not exists notes(id integer primary key autoincrement, repo text, key text, ts real,
+                                         text text, paths text);
+        create index if not exists notes_repo on notes(repo, id);
+        create index if not exists notes_key on notes(key, ts);
+        create table if not exists task_files(key text, path text, primary key(key, path));""")
+    db.commit()
+    return db
+
+
+def norm_glob(g, worktree=None):
+    """A path or glob relative to the repo root: no `./` or leading `/`, `**` as `*` (which matches `/` already),
+    and a trailing `/` meaning everything below."""
+    if not isinstance(g, str) or not g.strip() or len(g) > 300:
+        raise ValueError(f"bad path {g!r}: want a non-empty string of at most 300 characters")
+    g = g.strip().replace("\\", "/")
+    if worktree and g.startswith(worktree.rstrip("/") + "/"):
+        g = g[len(worktree.rstrip("/")) + 1:]
+    g = re.sub(r"\*+", "*", re.sub(r"(\*\*/)+", "*", re.sub(r"/+", "/", g)))
+    while g.startswith("./"):
+        g = g[2:]
+    g = g.lstrip("/")
+    if g in ("", "."):
+        return "*"
+    return g + "*" if g.endswith("/") else g
+
+
+def overlap(a, b):
+    """Whether two normalized globs may name the same file (each tried as a literal against the other)."""
+    return fnmatch.fnmatchcase(a, b) or fnmatch.fnmatchcase(b, a)
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
 
 
 def socket_path():
@@ -172,20 +261,30 @@ def rpc_error(rid, code, message):
 
 
 class Coord:
-    """The daemon's side of the channel: run tokens, the per-clone fetch lock, and the socket server.
+    """The daemon's side of the channel: run tokens, the per-clone fetch lock, peers, claims and notes, and the
+    socket server.
 
-    `settings` returns the current config (it is re-read on every poll)."""
+    `settings` returns the current config (it is re-read on every poll). `db` is the state database (an in-memory
+    one by default) and `db_lock` the lock its other users hold around it."""
 
     UNKNOWN_TOKEN, UNSUPPORTED_PROTOCOL, FAILED = -32001, -32002, -32000
+    MAX_PEERS, MAX_FILES, MAX_NOTES, MAX_GLOBS = 20, 50, 20, 50
+    NOTE_CHARS, NOTES_PER_HOUR, MAX_TTL_MINUTES = 1000, 30, 24 * 60
 
-    def __init__(self, settings):
+    def __init__(self, settings, db=None, db_lock=None):
         self.settings = settings
+        self.own_db = db is None
+        self.db = open_db(":memory:") if self.own_db else db
+        self.db_lock = db_lock or threading.Lock()
+        self.clock = time.time
         self.lock = threading.Lock()
         self.tokens = {}  # token -> the task it was minted for; only in memory, so a restart kills them all
         self.fetch_locks = {}  # git common dir -> lock held while fetching
         self.fetched = {}  # (common dir, base) -> (monotonic time the last fetch ended, its error or None)
+        self.file_locks = {}  # task key -> lock held while refreshing its changed files
         self.server = self.path = None
-        self.methods = {"fetch_base": self.fetch_base}
+        self.methods = {"fetch_base": self.fetch_base, "peers": self.peers, "claim": self.claim,
+                        "release": self.release, "note": self.note, "notes": self.notes}
 
     # --- tokens ---
 
@@ -229,6 +328,197 @@ class Coord:
         self.fetch(cd, task["base"])
         commit = sh(["git", "--git-dir", cd, "rev-parse", f"refs/remotes/origin/{task['base']}"]).strip()
         return {"ref": f"origin/{task['base']}", "commit": commit}
+
+    # --- peers, claims and notes ---
+
+    def q(self, sql, args=()):
+        with self.db_lock:
+            rows = self.db.execute(sql, args).fetchall()
+            self.db.commit()
+        return rows
+
+    def globs(self, task, params, required=False):
+        """The normalized `paths` argument (deduplicated, in order); [] when absent and not `required`."""
+        paths = params.get("paths")
+        if paths is None and not required:
+            return []
+        if not isinstance(paths, list) or not paths or len(paths) > self.MAX_GLOBS:
+            raise ValueError(f"`paths` must be a list of 1 to {self.MAX_GLOBS} paths or globs")
+        return list(dict.fromkeys(norm_glob(p, task.get("worktree")) for p in paths))
+
+    def live_claims(self, repo, exclude=None):
+        """Unexpired claims on `repo`, minus `exclude`'s own."""
+        return self.q("select c.key, c.glob, c.reason, c.expires, t.title from claims c left join tasks t "
+                      "on t.key = c.key where c.repo = ? and c.expires > ? and c.key != ? order by c.id",
+                      (repo, self.clock(), exclude or ""))
+
+    @staticmethod
+    def claim_view(c, title=True):
+        out = {"glob": c["glob"], "reason": c["reason"], "expires": iso(c["expires"])}
+        return {"key": c["key"], "title": c["title"], **out} if title else out
+
+    def claim(self, task, params):
+        globs = self.globs(task, params, required=True)
+        reason = params.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("`reason` must say what you are doing there")
+        ttl = params.get("ttl_minutes", 30)
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
+            raise ValueError("`ttl_minutes` must be a positive number")
+        expires = self.clock() + 60 * min(ttl, self.MAX_TTL_MINUTES)
+        with self.db_lock:  # claiming a glob again renews the lease
+            self.db.execute(f"delete from claims where key = ? and glob in ({', '.join('?' * len(globs))})",
+                            (task["key"], *globs))
+            self.db.executemany("insert into claims(repo, key, glob, reason, expires) values(?, ?, ?, ?, ?)",
+                                [(task["repo"], task["key"], g, reason.strip()[:300], expires) for g in globs])
+            self.db.commit()
+        others = [c for c in self.live_claims(task["repo"], task["key"]) if any(overlap(c["glob"], g) for g in globs)]
+        return {"claimed": globs, "expires": iso(expires), "overlaps": [self.claim_view(c) for c in others]}
+
+    def release(self, task, params):
+        globs = self.globs(task, params)
+        where, args = ("key = ?", [task["key"]])
+        if globs:
+            where += f" and glob in ({', '.join('?' * len(globs))})"
+            args += globs
+        with self.db_lock:
+            n = self.db.execute(f"delete from claims where {where}", args).rowcount
+            self.db.commit()
+        return {"released": n}
+
+    def drop_claims(self, key=None):
+        """Drop `key`'s claims (every task's without one): its run ended, it parked or it is Done."""
+        with self.db_lock:
+            if key is None:
+                self.db.execute("delete from claims")
+            else:
+                self.db.execute("delete from claims where key = ?", (key,))
+            self.db.commit()
+
+    def note(self, task, params):
+        text, globs = params.get("text"), self.globs(task, params)
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("`text` must be a non-empty string")
+        text = text.strip()
+        if len(text) > self.NOTE_CHARS:
+            raise ValueError(f"a note holds at most {self.NOTE_CHARS} characters; this one has {len(text)}")
+        now = self.clock()
+        with self.db_lock:
+            recent = self.db.execute("select count(*) from notes where key = ? and ts > ?",
+                                     (task["key"], now - 3600)).fetchone()[0]
+            if recent >= self.NOTES_PER_HOUR:
+                raise ValueError(f"rate limit: at most {self.NOTES_PER_HOUR} notes per task per hour")
+            nid = self.db.execute("insert into notes(repo, key, ts, text, paths) values(?, ?, ?, ?, ?)",
+                                  (task["repo"], task["key"], now, text, json.dumps(globs))).lastrowid
+            self.db.commit()
+        return {"id": nid}
+
+    def notes(self, task, params):
+        """Up to MAX_NOTES notes after `since_id`, the oldest page first so the cursor never skips any, each page
+        newest first."""
+        since, globs = params.get("since_id") or 0, self.globs(task, params)
+        if isinstance(since, bool) or not isinstance(since, int) or since < 0:
+            raise ValueError("`since_id` must be a note id (a non-negative integer)")
+        rows = self.q("select id, key, ts, text, paths from notes where repo = ? and id > ? order by id",
+                      (task["repo"], since))
+        found, cursor, more = [], since, False
+        for r in rows:
+            paths = json.loads(r["paths"] or "[]")
+            if globs and paths and not any(overlap(p, g) for p in paths for g in globs):
+                cursor = r["id"]
+                continue
+            if len(found) == self.MAX_NOTES:
+                more = True
+                break
+            found.append({"id": r["id"], "key": r["key"], "ts": iso(r["ts"]), "text": r["text"], "paths": paths})
+            cursor = r["id"]
+        return {"notes": found[::-1], "cursor": cursor, "more": more}
+
+    def peer_rows(self, task):
+        return self.q(f"select key, title, branch, phase, worktree, base, files_at from tasks where repo = ? "
+                      f"and key != ? and {LIVE} order by phase != 'running', key", (task["repo"], task["key"]))
+
+    @staticmethod
+    def changed_files(worktree, base):
+        """Files the branch in `worktree` changed against origin/<base>, committed or not (untracked included)."""
+        if not worktree or not Path(worktree).is_dir():
+            return []
+        found = set()
+        for args in (["diff", "--name-only", f"origin/{base}...HEAD"], ["diff", "--name-only", "HEAD"],
+                     ["ls-files", "--others", "--exclude-standard"]):
+            found.update(filter(None, sh(["git", "-c", "core.quotePath=false", *args], cwd=worktree,
+                                         check=False).splitlines()))
+        return sorted(found)
+
+    def refresh_files(self, t, ttl=None):
+        """Re-read task `t`'s changed files into task_files; with `ttl`, only when the set is older than that.
+        -> the files."""
+        with self.lock:
+            lock = self.file_locks.setdefault(t["key"], threading.Lock())
+        with lock:  # concurrent callers wait for one refresh and read its result
+            if ttl is not None:
+                row = self.q("select files_at from tasks where key = ?", (t["key"],))
+                at = row[0]["files_at"] if row else None
+                if at is not None and self.clock() - at < ttl:
+                    return [r["path"] for r in self.q("select path from task_files where key = ? order by path",
+                                                      (t["key"],))]
+            files = self.changed_files(t["worktree"], t["base"])
+            with self.db_lock:
+                self.db.execute("delete from task_files where key = ?", (t["key"],))
+                self.db.executemany("insert into task_files(key, path) values(?, ?)", [(t["key"], f) for f in files])
+                self.db.execute("update tasks set files_at = ? where key = ?", (self.clock(), t["key"]))
+                self.db.commit()
+            return files
+
+    def peers(self, task, params):
+        globs = self.globs(task, params)
+        ttl = float(self.settings().get("peers_ttl_seconds", 30))
+        claims = {}
+        for c in self.live_claims(task["repo"], task["key"]):
+            claims.setdefault(c["key"], []).append(c)
+        found, truncated = [], False
+        for r in self.peer_rows(task):
+            files, held = self.refresh_files(r, ttl), claims.get(r["key"], [])
+            if globs:
+                hit = [f for f in files if any(fnmatch.fnmatchcase(f, g) for g in globs)]
+                if not hit and not any(overlap(c["glob"], g) for c in held for g in globs):
+                    continue
+                files = hit + sorted(set(files) - set(hit))  # the matching ones first
+            if len(found) == self.MAX_PEERS:
+                truncated = True
+                break
+            truncated |= len(files) > self.MAX_FILES
+            found.append({"key": r["key"], "title": r["title"], "branch": r["branch"], "phase": r["phase"],
+                          "claims": [self.claim_view(c, title=False) for c in held],
+                          "files": files[:self.MAX_FILES], "file_count": len(files)})
+        return {"peers": found, "truncated": truncated}
+
+    def summary(self, task):
+        """A line for the start of a turn naming the other tasks on the repo; "" when there are none."""
+        rows = self.peer_rows(task)
+        if not rows:
+            return ""
+        shown = ", ".join(f"{r['key']} \"{r['title']}\" ({r['phase']})" for r in rows[:10])
+        if len(rows) > 10:
+            shown += f" and {len(rows) - 10} more"
+        n = len(rows)
+        return (f"{n} other agent{'s are' if n > 1 else ' is'} working on this repo: {shown}. Call the `peers` and "
+                "`notes` tools before editing shared files, `claim` the files you are about to change, and leave a "
+                "`note` about changes the others must know of (renames, moved files, changed interfaces).")
+
+    def prune(self):
+        """Drop expired claims, notes older than `notes_retention_days` or from tasks Done for over a day, and the
+        changed-file sets of finished tasks."""
+        days = float(self.settings().get("notes_retention_days", 7))
+        now, day_ago = self.clock(), (utcnow() - timedelta(days=1)).isoformat()
+        with self.db_lock:
+            self.db.execute("delete from claims where expires <= ?", (now,))
+            self.db.execute("delete from notes where ts < ?", (now - days * 86400,))
+            self.db.execute("delete from notes where key in "
+                            "(select key from tasks where phase = 'done' and done_at < ?)", (day_ago,))
+            self.db.execute("delete from task_files where key in "
+                            "(select key from tasks where phase in ('done', 'epic'))")
+            self.db.commit()
 
     # --- rpc ---
 
@@ -284,6 +574,8 @@ class Coord:
             self.server.server_close()
             self.path.unlink(missing_ok=True)
             self.server = None
+        if self.own_db:
+            self.db.close()
 
 
 class _Conn(socketserver.StreamRequestHandler):
@@ -371,21 +663,10 @@ class Daemon:
         self.root = Path(cfg.get("worktree_root", "~/agents/worktrees")).expanduser()
         self.root.mkdir(parents=True, exist_ok=True)
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(STATE_DIR / "agentd.db", check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("""create table if not exists tasks(
-            key text primary key, repo text, number int, item_id text, title text,
-            branch text, worktree text, base text, session text, pr int,
-            phase text, since text)""")
-        for col in ("agent", "model"):  # databases from before the Codex fallback / the Model field
-            try:
-                self.db.execute(f"alter table tasks add column {col} text")
-            except sqlite3.OperationalError:
-                pass
-        self.db.execute("create table if not exists limits(agent text primary key, until text)")
+        self.db = open_db(STATE_DIR / "agentd.db")
         self.lock = threading.Lock()
         self.running = {}
-        self.coord = Coord(lambda: self.cfg)
+        self.coord = Coord(lambda: self.cfg, self.db, self.lock)
         self.coord.serve(socket_path())
 
     # --- state ---------------------------------------------------------------
@@ -435,7 +716,9 @@ class Daemon:
 
     def recover(self):
         """Tasks that were running when the daemon died go back to Ready when their session can be resumed
-        (Claude's id is saved before the run starts); the rest (Codex, whose id comes at the end) are parked."""
+        (Claude's id is saved before the run starts); the rest (Codex, whose id comes at the end) are parked.
+        No run survived the restart, so no claim is held any more."""
+        self.coord.drop_claims()
         for t in self.db.execute("select * from tasks where phase='running'").fetchall():
             log.warning("recovering interrupted task %s", t["key"])
             if self.session_agent(t) == "claude" and t["worktree"] and Path(t["worktree"]).exists():
@@ -529,6 +812,10 @@ class Daemon:
             self.repos = self.cfg.get("repos", {})
         except (OSError, tomllib.TOMLDecodeError):
             log.exception("config reload failed; keeping the previous one")
+        try:
+            self.coord.prune()
+        except sqlite3.Error:
+            log.exception("pruning claims and notes failed")
         items = self.board.items()
         cards = {self.key(it["content"]): it for it in items if (it.get("content") or {}).get("type") == "Issue"}
         for key, it in cards.items():
@@ -605,7 +892,7 @@ class Daemon:
             log.info("epic %s: all sub-issues closed", key)
             self.comment(repo, c["number"], "All sub-issues are closed. Moving the Epic to **Done**.")
             self.board.set_status(it["id"], "Done")
-            self.put(key, phase="done")
+            self.put(key, phase="done", done_at=utcnow().isoformat())
             self.notify(key, "done")
             return
         card = cards.get(self.key(sub))
@@ -778,16 +1065,25 @@ class Daemon:
     def run_agent(self, agent, t, prompt, session):
         """Run one agent turn -> (final message, session id). Raises LimitHit when the agent is out of usage.
 
-        origin/<base> is fetched first, and the turn gets a fresh token for the agentd MCP server."""
+        origin/<base> is fetched first, and the turn gets a fresh token for the agentd MCP server and a line about
+        the other tasks on the repo, if any. When it ends, its claims are dropped and its changed files re-read
+        for `peers`."""
         try:
             self.coord.fetch(git_common_dir(t["worktree"]), t["base"])
         except RuntimeError as e:  # a stale origin/<base> is no reason to skip the turn
             log.warning("%s: fetch before the turn failed: %s", t["key"], e)
+        if others := self.coord.summary(t):
+            prompt += "\n\n" + others
         token = self.coord.mint(t)
         try:
             return (self.run_codex if agent == "codex" else self.run_claude)(t, prompt, session, token)
         finally:
             self.coord.revoke(token)
+            self.coord.drop_claims(t["key"])
+            try:
+                self.coord.refresh_files(t)
+            except Exception as e:
+                log.warning("%s: reading the changed files failed: %s", t["key"], e)
 
     @staticmethod
     def mcp_server(token, path):
@@ -939,17 +1235,19 @@ class Daemon:
         self.comment(t["repo"], t["number"], body)
         self.board.set_status(t["item_id"], "Needs input")
         self.put(t["key"], phase="waiting")
+        self.coord.drop_claims(t["key"])
         self.notify(t["key"], "needs input")
 
     def cleanup(self, t):
+        self.coord.drop_claims(t["key"])
         if not t["worktree"]:  # an Epic that never had an agent
-            self.put(t["key"], phase="done")
+            self.put(t["key"], phase="done", done_at=utcnow().isoformat())
             return
         src = Path(self.repo_conf(t["repo"])["path"]).expanduser()
         r = subprocess.run(["git", "worktree", "remove", t["worktree"]], cwd=src, capture_output=True, text=True)
         if r.returncode and Path(t["worktree"]).exists():
             log.warning("keeping %s: %s", t["worktree"], r.stderr.strip())
-        self.put(t["key"], phase="done")
+        self.put(t["key"], phase="done", done_at=utcnow().isoformat())
         log.info("cleaned up %s", t["key"])
         self.notify(t["key"], "done")
 
@@ -1031,8 +1329,15 @@ def main():
         db = sqlite3.connect(STATE_DIR / "agentd.db")
         cols = {r[1] for r in db.execute("pragma table_info(tasks)")}
         agent, model = ("agent" if "agent" in cols else "null"), ("model" if "model" in cols else "null")
-        for row in db.execute(f"select key, phase, pr, branch, {agent}, {model} from tasks order by key"):
-            print(*row, sep="\t")
+        coord = db.execute("select 1 from sqlite_master where name='notes'").fetchone()
+        notes = "(select count(*) from notes n where n.key = tasks.key)" if coord else "0"
+        for row in db.execute(f"select key, phase, pr, branch, {agent}, {model}, {notes} from tasks order by key"):
+            print(*row[:-1], f"{row[-1]} note{'' if row[-1] == 1 else 's'}", sep="\t")
+            if coord:
+                for glob, reason, expires in db.execute("select glob, reason, expires from claims where key = ? and "
+                                                        "expires > ? order by id", (row[0], time.time())):
+                    print(f"  claims {glob} until {Daemon.when(datetime.fromtimestamp(expires, timezone.utc))}: "
+                          f"{reason}")
         if db.execute("select 1 from sqlite_master where name='limits'").fetchone():
             for agent, until in db.execute("select agent, until from limits"):
                 if parse_ts(until) > utcnow():

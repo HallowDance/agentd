@@ -83,6 +83,9 @@ Tools:
 | Tool | What it does |
 |---|---|
 | `fetch_base` | Fetches the task's base branch from `origin` and returns `origin/<base>` and its commit |
+| `peers(paths?)` | The other active tasks on the repo: issue, branch, phase, claims and changed files |
+| `claim(paths, reason, ttl_minutes=30)` / `release(paths?)` | Advisory leases on paths; `claim` returns the overlapping claims other tasks hold |
+| `note(text, paths?)` / `notes(since_id?, paths?)` | The repo's notice board for agents |
 
 All fetches go through one helper: the daemon's own (new worktree, before each agent turn, before pushing) and
 `fetch_base`. It holds one lock per clone (`git rev-parse --git-common-dir`). A caller that arrives while a fetch runs
@@ -90,6 +93,29 @@ waits and shares its result, and a fetch that succeeded in the last `fetch_coale
 many agents asking at once cost one network fetch. The daemon fetches before every turn, so agents rebase onto
 `origin/<base>` and only call `fetch_base` when they need a newer one. Claude can't run `git fetch`; Codex is only told
 not to (as with `git push`).
+
+Agents on one repo never wait for each other or negotiate live (a reply may never come). They share a view, leave
+notes and hold leases that expire on their own:
+
+- **Peers.** `peers` lists the repo's other tasks that have a worktree and aren't Done, with their changed files
+  (`git diff --name-only origin/<base>...HEAD`, plus uncommitted and untracked ones). The daemon caches each task's
+  set in the `task_files` table, re-reads it after every turn and when it is older than `peers_ttl_seconds` (30).
+  With `paths`, only peers whose changed files or claims match are listed. An answer holds at most 20 peers and 50
+  files each, and sets `truncated` when it cut any.
+- **Claims.** `claim` always succeeds. Paths are normalized globs relative to the repo root (`fnmatch`, where `*`
+  also matches `/`; a trailing `/` means everything below), and two globs overlap when either matches the other.
+  Claiming a glob again renews it. Claims expire after `ttl_minutes` (at most a day), and the daemon drops a task's
+  claims when its turn ends, when it parks and when it goes Done (and all of them on start), so a crashed agent
+  holds nothing.
+- **Notes.** `notes` returns up to 20 notes after `since_id`, newest first, with a `cursor` to pass as the next
+  `since_id` and `more` when another page follows. With `paths` it keeps notes about matching paths and notes
+  without paths (about the whole repo). A note holds at most 1,000 characters, and a task can post 30 an hour.
+  Notes are pruned on every poll after `notes_retention_days` (7), or one day after their task went Done. They are
+  for agents only and never go to Telegram.
+
+When a turn starts and other tasks are active on the repo, its prompt ends with a line naming them and asking the
+agent to call `peers` and `notes` before editing shared files. A task alone on its repo gets nothing extra.
+`agentd status` shows each task's note count and live claims.
 
 ### Codex fallback
 
@@ -193,7 +219,7 @@ agentd stores no credentials of its own, apart from the optional Telegram bot to
 | Path | Contents |
 |---|---|
 | `~/.config/agentd/config.toml` | Board, repos and limits (see `config.example.toml`) |
-| `~/.local/state/agentd/agentd.db` | Task state, session IDs and usage-limit reset times (SQLite) |
+| `~/.local/state/agentd/agentd.db` | Task state, session IDs, usage-limit reset times, and claims, notes and changed files for [coordination](#coordination) (SQLite) |
 | `$XDG_RUNTIME_DIR/agentd.sock` | The [coordination](#coordination) socket (fallback `~/.local/state/agentd/agentd.sock`) |
 | `worktree_root` (default `~/agents/worktrees`) | One git worktree per issue |
 
