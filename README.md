@@ -52,70 +52,65 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
 
 ## How it works
 
-- Polls the board with `gh` every `poll_seconds`.
+- Polls the board with `gh` every `poll_seconds`, up to `max_parallel` agents at once.
 - New task: creates the worktree `~/agents/worktrees/<repo>-<n>` on the branch `agent/<n>-<slug>` from `origin/<default branch>`, then runs `claude -p` headless with the issue as the prompt.
-- The agent commits locally and ends with `DONE:` or `NEEDS_INPUT:`. On `DONE:` the daemon pushes and opens (or updates) the PR with `Closes #n`.
+- The agent commits locally and ends with `DONE:` or `NEEDS_INPUT:`. On `DONE:` the daemon rebases the branch onto the latest base (one more agent turn if it conflicts), pushes, and opens (or updates) the PR with `Closes #n`. It then comments `Opened <url> for review.` on the issue and moves the card to **In review**. A reply on an existing PR goes on the PR as a comment instead, with a link on the issue if you wrote on the issue.
+- A task with no commits, no verdict, or a rebase it can't finish goes to **Needs input** with a comment saying why. A failed run (crash, timeout, error) does too, with the error in the comment; move the card to **Ready** to retry.
 - The agent's session ID is stored in `~/.local/state/agentd/agentd.db`, so feedback rounds resume the same conversation.
-  Claude's ID is saved before the run starts: after a daemon restart or a timeout, the task resumes that session
-  (a restart puts its card back in Ready on its own). Codex reports its ID only at the end, so an interrupted Codex
-  task is parked in Needs input.
 - Only comments by `owner` count as feedback. Daemon comments carry the `🤖 **agentd**` marker and are skipped.
 - Agents always run without user hooks and without Co-Authored-By trailers. `git push`, `git fetch`, `systemctl` and `sudo` are denied.
 
-### Coordination
+### Restarts and closed cards
 
-Tasks on one repo share a git directory (worktrees of one clone), so two `git fetch`es at once can fail on the ref
-lock. The daemon and its agents coordinate through a channel the daemon owns:
+- **Daemon restart.** A Claude task that was running resumes its session: its card goes back to **Ready** with a comment, and the next poll continues it (the agent is told to check `git status` and `git log`). Claude's session ID is saved before the run starts, so this also covers a timeout. Codex reports its ID only at the end, so an interrupted Codex task is parked in **Needs input**; move it to **Ready** to start it again. A restart also revokes every [token](#coordination) and drops every claim.
+- **Issue closed.** The card moves to **Done** and the worktree is removed (on the next poll after the agent's turn, if one is running).
+- **PR merged.** The card moves to **Done** and the worktree is removed.
+- **PR closed without merging.** The card moves to **Needs input** with a comment. Reply with what to change (or move it to **Ready**) and the next `DONE:` opens a new PR.
+- **Card moved to Done by hand.** Same cleanup. The worktree is kept, with a warning in the log, if it has uncommitted changes.
 
-- **Socket.** The daemon listens on `$XDG_RUNTIME_DIR/agentd.sock` (or `~/.local/state/agentd/agentd.sock`), mode
-  0600. It speaks newline-delimited JSON-RPC 2.0, and every request carries `"protocol": 1` and a token in its params.
-  Unknown methods and protocol versions get a JSON-RPC error. Only one daemon can listen at a time.
-- **Tokens.** Each agent turn gets a random token, kept only in the daemon's memory. It maps to that task, and every
-  request made with it is scoped to the task's worktree and base branch. The token is revoked when the turn ends
-  (a daemon restart revokes all of them), and a request with an unknown token gets an error.
-- **MCP shim.** `agentd mcp` is a stdio MCP server with no state of its own. It reads `AGENTD_TOKEN` and
-  `AGENTD_SOCKET` from its environment and forwards each tool call to the socket. If the daemon is unreachable, the
-  tool returns an error result. Claude gets it through `--mcp-config` (a file under `~/.local/state/agentd`, mode 0600,
-  deleted after the turn) with `mcp__agentd__*` allowed. Codex gets it through `-c mcp_servers.agentd.*`.
+Closing an issue or merging a PR is noticed on the next poll.
 
-Tools:
+### Status and notifications
 
-| Tool | What it does |
+`agentd status` reads the database, so it works while the daemon runs or not. One line per task, tab-separated:
+
+```
+me/app#12	review	15	agent/12-fix-login	claude	opus	0 notes
+me/app#13	running	None	agent/13-docs	claude	None	1 note
+  claims docs/* until Dec 25 21:06 EET: rewrite
+claude out of usage until Dec 26 01:51 EET
+```
+
+| Column | Meaning |
 |---|---|
-| `fetch_base` | Fetches the task's base branch from `origin` and returns `origin/<base>` and its commit |
-| `peers(paths?)` | The other active tasks on the repo: issue, branch, phase, claims and changed files |
-| `claim(paths, reason, ttl_minutes=30)` / `release(paths?)` | Advisory leases on paths; `claim` returns the overlapping claims other tasks hold |
-| `note(text, paths?)` / `notes(since_id?, paths?)` | The repo's notice board for agents |
+| 1 | Task: `owner/repo#issue` |
+| 2 | Phase: `running`, `interrupted` (waiting to resume after a restart), `waiting` (Needs input, or Ready waiting for usage), `review`, `epic`, `done` |
+| 3 | PR number, or `None` |
+| 4 | Branch |
+| 5 | Agent whose session the task holds (`claude` or `codex`) |
+| 6 | Model from the card's `Model` field (lowercased), or `None` |
+| 7 | Notes the task has posted that are still stored |
 
-All fetches go through one helper: the daemon's own (new worktree, before each agent turn, before pushing) and
-`fetch_base`. It holds one lock per clone (`git rev-parse --git-common-dir`). A caller that arrives while a fetch runs
-waits and shares its result, and a fetch that succeeded in the last `fetch_coalesce_seconds` (20) counts as fresh, so
-many agents asking at once cost one network fetch. The daemon fetches before every turn, so agents rebase onto
-`origin/<base>` and only call `fetch_base` when they need a newer one. Claude can't run `git fetch`; Codex is only told
-not to (as with `git push`).
+Indented `claims` lines list the task's live [claims](#claim--release). A last line per agent says when its usage limit lifts.
 
-Agents on one repo never wait for each other or negotiate live (a reply may never come). They share a view, leave
-notes and hold leases that expire on their own:
+Each time a task changes state, `notify_cmd` runs with `<task> <event>` appended (`notify-send agentd "me/app#12 ready for review"`; set `[]` to turn it off), and the [Telegram](#setup) message goes out if configured:
 
-- **Peers.** `peers` lists the repo's other tasks that have a worktree and aren't Done, with their changed files
-  (`git diff --name-only origin/<base>...HEAD`, plus uncommitted and untracked ones). The daemon caches each task's
-  set in the `task_files` table, re-reads it after every turn and when it is older than `peers_ttl_seconds` (30).
-  With `paths`, only peers whose changed files or claims match are listed. An answer holds at most 20 peers and 50
-  files each, and sets `truncated` when it cut any.
-- **Claims.** `claim` always succeeds. Paths are normalized globs relative to the repo root (`fnmatch`, where `*`
-  also matches `/`; a trailing `/` means everything below), and two globs overlap when either matches the other.
-  Claiming a glob again renews it. Claims expire after `ttl_minutes` (at most a day), and the daemon drops a task's
-  claims when its turn ends, when it parks and when it goes Done (and all of them on start), so a crashed agent
-  holds nothing.
-- **Notes.** `notes` returns up to 20 notes after `since_id`, newest first, with a `cursor` to pass as the next
-  `since_id` and `more` when another page follows. With `paths` it keeps notes about matching paths and notes
-  without paths (about the whole repo). A note holds at most 1,000 characters, and a task can post 30 an hour.
-  Notes are pruned on every poll after `notes_retention_days` (7), or one day after their task went Done. They are
-  for agents only and never go to Telegram.
+| Emoji | Status | Event |
+|---|---|---|
+| 🟣 | In review | A PR is open for review |
+| 🟠 | Needs input | The agent asked questions, or stopped without a verdict |
+| 🔴 | Failed | The run failed; the card is in Needs input |
+| ✅ | Done | The issue or PR is closed and the worktree cleaned up (also an Epic finishing) |
+| ⏳ | Waiting for usage | Every agent is out of usage; the card waits in Ready |
+| 🔁 | Interrupted by a restart | A Codex task was parked by a daemon restart |
 
-When a turn starts and other tasks are active on the repo, its prompt ends with a line naming them and asking the
-agent to call `peers` and `notes` before editing shared files. A task alone on its repo gets nothing extra.
-`agentd status` shows each task's note count and live claims.
+The Telegram message has three lines: the emoji and status in bold, the issue as a short link plus its title, and the PR link when there is one.
+
+```
+🟣 In review
+agentd#18 Coordination channel 3: README
+PR #20
+```
 
 ### Codex fallback
 
@@ -135,6 +130,191 @@ the repo's `.git` and `codex_writable_roots`, and it runs with `--ignore-rules`,
 `~/.codex/rules` let commands run outside the sandbox. The sandbox blocks `systemctl --user`, `sudo` and writes outside
 those roots. Unlike Claude's `disallowed_tools`, it can't block single commands: with `codex_network = true` (default)
 an agent could still run `git push`. Set `codex_network = false` for repos that build offline.
+
+## Coordination
+
+Agents working on one repo share a git directory (their worktrees belong to one clone), so two `git fetch`es at once can fail on the ref lock, and two agents can edit the same files without knowing. The daemon owns a small channel that every agent reaches as an MCP server called `agentd`.
+
+What it is for:
+
+- Serializing `git fetch` per clone, so agents never race on it.
+- Showing an agent what the other tasks on its repo are changing, and letting them mark files they are about to edit.
+- A notice board for things the others must know ("renamed X to Y").
+
+What it doesn't do: agents never wait for each other or negotiate live (a reply might never come), and claims are advisory. The daemon blocks no edit and no push; two agents that ignore each other's claims still conflict, and the rebase before the push catches that.
+
+### How it works
+
+- **Socket.** The daemon listens on `$XDG_RUNTIME_DIR/agentd.sock`, or `~/.local/state/agentd/agentd.sock` when `XDG_RUNTIME_DIR` is unset, with mode 0600. It speaks newline-delimited JSON-RPC 2.0, and every request carries `"protocol": 1` and a `token` in its params. A wrong protocol version or an unknown method gets a JSON-RPC error. A socket left by a dead daemon is replaced; if another daemon is listening, the new one exits with `another agentd is listening on <path>`. That includes `agentd once` while the service runs.
+- **Tokens.** Each agent turn gets a random token, kept only in the daemon's memory. It maps to that task, so every request made with it is scoped to the task's repo, worktree and base branch. The token is revoked when the turn ends, and a daemon restart revokes all of them. A request with an unknown token gets an error.
+- **MCP shim.** `agentd mcp` is a stdio MCP server with no state of its own. It reads `AGENTD_TOKEN` and `AGENTD_SOCKET` (default: the socket path above) from its environment and forwards each tool call to the socket. If the daemon is unreachable, the tool returns an error result instead of hanging the agent.
+- **Protocol version.** `PROTOCOL = 1` in `agentd.py`; the shim reports it as the server version. Daemon and shim are the same file, so a mismatch only happens if an agent keeps a shim running across an upgrade of the daemon.
+
+### How each agent gets it
+
+The daemon mints a token and writes the config before each turn.
+
+**Claude** gets `--mcp-config <file>` and `--allowedTools mcp__agentd__*`. The file is `~/.local/state/agentd/mcp-<owner>-<repo>-<n>.json`, mode 0600, deleted when the turn ends:
+
+```json
+{"mcpServers": {"agentd": {
+  "command": "/usr/bin/python3",
+  "args": ["/home/you/agentd/agentd.py", "mcp"],
+  "env": {"AGENTD_TOKEN": "<random>", "AGENTD_SOCKET": "/run/user/1000/agentd.sock"}}}}
+```
+
+`command` is the Python that runs the daemon and `args[0]` the real path of `agentd.py` (the symlink is resolved).
+
+**Codex** gets the same server as `-c` overrides on `codex exec`:
+
+```
+-c mcp_servers.agentd.command="/usr/bin/python3"
+-c mcp_servers.agentd.args=["/home/you/agentd/agentd.py", "mcp"]
+-c mcp_servers.agentd.tool_timeout_sec=600
+-c mcp_servers.agentd.env.AGENTD_TOKEN="<random>"
+-c mcp_servers.agentd.env.AGENTD_SOCKET="/run/user/1000/agentd.sock"
+```
+
+The timeout is long because a `fetch_base` can wait behind another agent's fetch. The Codex token shows up in the process list, readable by your own user only; it is useless once the turn ends.
+
+If other tasks are active on the repo, the prompt of a turn ends with a line naming them and asking the agent to call `peers` and `notes` before editing shared files, to `claim` what it edits and to leave a `note`. A task alone on its repo gets nothing extra.
+
+### Tools
+
+Every tool returns its result as JSON text. The examples below are real output; `o/r#2` is another task on the repo. Paths are relative to the repo root.
+
+#### `fetch_base`
+
+No arguments. Fetches the task's base branch from `origin` and returns the ref and its commit.
+
+```json
+{"ref": "origin/main", "commit": "71cba2625b32322e241c5c3e5de15de4fefccc7b"}
+```
+
+All fetches go through one helper: the daemon's own (new worktree, before each agent turn, before and during the rebase) and this tool. It holds one lock per clone (`git rev-parse --git-common-dir`). A caller that arrives while a fetch runs waits and shares its result, and a fetch that succeeded in the last `fetch_coalesce_seconds` counts as fresh, so many agents asking at once cost one network fetch. A failed fetch is reported to every caller that waited on it. The daemon fetches before every turn, so agents rebase onto `origin/<base>` and only call `fetch_base` when they need a newer one.
+
+#### `peers`
+
+| Argument | |
+|---|---|
+| `paths` (optional) | List of paths or globs. Only peers whose changed files or claims match are returned |
+
+The other tasks on the repo that have a worktree and aren't Done: issue key, title, branch, phase, claims, and changed files (`git diff --name-only origin/<base>...HEAD`, plus uncommitted and untracked files). The daemon caches each task's file set in the `task_files` table and re-reads it after every turn, and when it is older than `peers_ttl_seconds`. With `paths`, matching files are listed first. At most 20 peers and 50 files each; `file_count` is the real number and `truncated` is true when anything was cut.
+
+```json
+{"peers": [{"key": "o/r#2", "title": "t2", "branch": "agent/2-y", "phase": "running",
+            "claims": [{"glob": "src/*", "reason": "renaming stage", "expires": "2026-12-25T19:21:34+00:00"}],
+            "files": ["src/app.py"], "file_count": 1}],
+ "truncated": false}
+```
+
+#### `claim` / `release`
+
+| Tool | Arguments |
+|---|---|
+| `claim` | `paths` (1 to 50, required), `reason` (required), `ttl_minutes` (default 30, at most 1440) |
+| `release` | `paths` (optional; exactly as claimed). Without it, all the task's claims |
+
+`claim` always succeeds. It returns the normalized globs, when they expire, and the claims other tasks hold that overlap them, so the agent can pick other files or keep its edits there small. Globs are `fnmatch` patterns (`*` also matches `/`, `**` counts as `*`, a trailing `/` means everything below), and two globs overlap when either matches the other. Claiming a glob again renews it. `release` returns how many claims it dropped.
+
+```json
+> claim {"paths": ["src/app.py"], "reason": "fix"}
+{"claimed": ["src/app.py"], "expires": "2026-12-25T19:21:34+00:00",
+ "overlaps": [{"key": "o/r#2", "title": "t2", "glob": "src/*", "reason": "renaming stage",
+               "expires": "2026-12-25T19:21:34+00:00"}]}
+> release {}
+{"released": 1}
+```
+
+Claims expire on their own. The daemon also drops a task's claims when its turn ends, when it parks, and when it goes Done, and all of them on start, so a crashed agent holds nothing.
+
+#### `note` / `notes`
+
+| Tool | Arguments |
+|---|---|
+| `note` | `text` (required, at most 1,000 characters), `paths` (optional). 30 notes per task per hour |
+| `notes` | `since_id` (optional integer), `paths` (optional) |
+
+`notes` returns up to 20 notes after `since_id`, newest first, with a `cursor` to pass as the next `since_id`, and `more` when another page follows. With `paths` it keeps notes about matching paths and notes without paths (about the whole repo). Notes are visible to every task on the repo. They are for agents only and never go to Telegram or GitHub.
+
+```json
+> note {"text": "renamed QuestDef.stage to step", "paths": ["src/"]}
+{"id": 1}
+> notes {}
+{"notes": [{"id": 1, "key": "o/r#2", "ts": "2026-12-25T18:51:34+00:00",
+            "text": "renamed QuestDef.stage to step", "paths": ["src/*"]}],
+ "cursor": 1, "more": false}
+```
+
+Notes are pruned on every poll after `notes_retention_days`, or one day after their task went Done.
+
+### Config keys
+
+| Key | Default | Meaning |
+|---|---|---|
+| `fetch_coalesce_seconds` | 20 | A fetch of `origin/<base>` this recent counts as fresh |
+| `peers_ttl_seconds` | 30 | `peers` re-reads a task's changed files when they are older than this |
+| `notes_retention_days` | 7 | Notes older than this are deleted |
+
+All three are re-read on every poll. The socket path and the limits above (20 peers, 50 files, 1,000 characters, 30 notes an hour, 1 day of claim) are fixed in the code.
+
+### Troubleshooting
+
+- **The agent says the daemon is unreachable.** The error names the socket path: `agentd daemon unreachable at <path>: ...`. Check the daemon runs (`systemctl --user status agentd`) and that the file exists (`ls -l $XDG_RUNTIME_DIR/agentd.sock`, mode `srw-------`). The daemon creates it on start and removes it on a clean stop. A socket left by a crash is replaced by the next daemon.
+- **`another agentd is listening on <path>`.** A second daemon started, e.g. `agentd once` while the service runs. Stop one of them.
+- **`unknown or expired token`.** The turn ended or the daemon restarted since the token was minted, and the agent kept using the old shim. A restart already puts Claude tasks back to Ready, which starts a new turn with a new token. If an agent persists, move its card to Ready.
+- **No `mcp__agentd__*` tools in the agent.** Look at `~/.local/state/agentd/` during a turn for the `mcp-*.json` file and check its `command` and `args` paths exist. For Codex, check that `codex exec` accepts `-c mcp_servers...` (a current version does).
+- **Test the shim by hand.** The handshake and `tools/list` need no daemon and no valid token. A tool call reaches the daemon, which rejects a made-up token:
+
+  ```sh
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"notes","arguments":{}}}' \
+    | AGENTD_TOKEN=x ~/.local/bin/agentd mcp
+  ```
+
+  The first reply is `{"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "agentd", "version": "1"}}}`, the second lists the six tools, and the third returns `agentd: unknown or expired token` with `isError: true` when the daemon is up, or `agentd daemon unreachable at <path>: ...` when it is down. Set `AGENTD_SOCKET` to test another socket.
+- **Logs.** The daemon logs to stderr: `journalctl --user -u agentd -f` for the service. Failed tool calls appear as `<task>: <tool> failed: <error>`, and `agentd once` prints to the terminal.
+
+### Safety
+
+Through the channel an agent can read the other tasks' key, title, branch, phase, claims and changed file names on its own repo, read and post notes, hold advisory claims, and make the daemon run `git fetch origin <its base branch>` in its own clone. It can't read file contents, reach another repo's tasks (the token carries the repo), run any other command, push, or change a card. The socket is mode 0600 and every call needs a live token.
+
+Notes and claim reasons come from agents, so treat them as untrusted input: an agent that reads a note is reading text another agent (or whatever that agent read) wrote.
+
+Claude can't run `git fetch` (denied in `BASE_DISALLOWED`), so `fetch_base` is its only way to fetch. Codex has no per-command deny list (see [Codex fallback](#codex-fallback)); only its prompt tells it to use `fetch_base`, so it can still run `git fetch` itself and race another agent on the ref lock.
+
+## Configuration
+
+`config.example.toml` lists every key. The config is re-read on every poll; `[repos."owner/name"]` tables can override the keys marked below.
+
+| Key | Default | Per repo | Meaning |
+|---|---|---|---|
+| `owner` | required | | GitHub login that owns the board; only this user's comments count |
+| `project` | required | | Board number from its URL |
+| `poll_seconds` | 120 | | Time between polls |
+| `max_parallel` | 2 | | Agents running at once |
+| `timeout_minutes` | 60 | yes | Kill a turn after this long |
+| `permission_mode` | `auto` | yes | Claude's permission mode; `acceptEdits` is stricter |
+| `model` | Claude's default | yes | `claude --model` (a card's `Model` field wins) |
+| `agents` | `["claude"]` | yes | Agents in order of preference (see [Codex fallback](#codex-fallback)) |
+| `limit_cooldown_minutes` | 60 | | Wait when an agent's reset time can't be read |
+| `codex_model` | from `~/.codex/config.toml` | yes | Codex's model |
+| `codex_network` | `true` | yes | Network inside the Codex sandbox |
+| `codex_writable_roots` | `[]` | yes | Extra writable directories for Codex |
+| `worktree_root` | `~/agents/worktrees` | | One worktree per issue |
+| `notify_cmd` | `["notify-send", "agentd"]` | | Command run with `<task> <event>` appended; `[]` disables it |
+| `review_auto_resume` | `true` | | Resume In review cards on the codeword |
+| `review_codeword` | `AGENT GO` | | Case-sensitive, whole words |
+| `search_roots` | `["~"]` | | Where to look for local clones (5 levels deep) |
+| `clone_root` | `~/agents/repos` | | Where repos with no local clone are cloned |
+| `fetch_coalesce_seconds` | 20 | | See [Coordination](#config-keys) |
+| `peers_ttl_seconds` | 30 | | See [Coordination](#config-keys) |
+| `notes_retention_days` | 7 | | See [Coordination](#config-keys) |
+| `[telegram]` `chat_id`, `token_file` | none; `~/.config/agentd/telegram-token` | | See [Setup](#setup) |
+
+Only in a repo table: `path` (a specific local clone), `base` (default: origin's HEAD branch), `setup` (shell command run once in each new worktree), `allowed_tools` and `disallowed_tools` (extra Claude tool rules; `git push`, `git fetch`, `systemctl` and `sudo` stay denied).
 
 ## Requirements
 
@@ -195,7 +375,8 @@ agentd stores no credentials of its own, apart from the optional Telegram bot to
    The unit runs `~/.local/bin/agentd`. User services get a minimal `PATH`, so if `gh` or `claude` aren't in `/usr/bin` or `/usr/local/bin`, add a line such as `Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin` under `[Service]`. To keep the service running after you log out, run `loginctl enable-linger`.
 
 7. **Optional: get notifications on your phone (Telegram).** Every desktop notification (ready for review, needs
-   input, failed, done, waiting for usage) can also go to a Telegram chat: the status in bold with an emoji, then the issue and PR as short links.
+   input, failed, done, waiting for usage, interrupted by a restart) can also go to a Telegram chat: the status in bold
+   with an emoji, then the issue and PR as short links (see [Status and notifications](#status-and-notifications)).
 
    1. In Telegram, message [@BotFather](https://t.me/BotFather), send `/newbot` and follow the prompts. Save the token
       it gives you: `install -m 600 /dev/null ~/.config/agentd/telegram-token`, then paste the token into that file.
@@ -214,13 +395,19 @@ agentd stores no credentials of its own, apart from the optional Telegram bot to
       # token_file = "~/.config/agentd/telegram-token"   # the default
       ```
 
+      The token file holds only the bot token and is read on each send. A failed send is logged
+      (`telegram notification failed: ...`) and never stops the daemon.
+
 ## Files
 
 | Path | Contents |
 |---|---|
 | `~/.config/agentd/config.toml` | Board, repos and limits (see `config.example.toml`) |
-| `~/.local/state/agentd/agentd.db` | Task state, session IDs, usage-limit reset times, and claims, notes and changed files for [coordination](#coordination) (SQLite) |
-| `$XDG_RUNTIME_DIR/agentd.sock` | The [coordination](#coordination) socket (fallback `~/.local/state/agentd/agentd.sock`) |
+| `~/.local/state/agentd/agentd.db` | SQLite. Tables: `tasks` (state, session IDs, PR, model), `limits` (usage-limit reset times), and for [coordination](#coordination) `claims`, `notes` and `task_files` (each task's changed files) |
+| `$XDG_RUNTIME_DIR/agentd.sock` | The [coordination](#coordination) socket, mode 0600 (fallback `~/.local/state/agentd/agentd.sock`) |
+| `~/.local/state/agentd/mcp-<owner>-<repo>-<n>.json` | The Claude MCP config of a running turn, mode 0600, deleted when the turn ends |
+| `~/.local/state/agentd/codex-<owner>-<repo>-<n>.txt` | Codex's last message of a running turn |
+| `~/.config/agentd/telegram-token` | Optional bot token, `chmod 600` |
 | `worktree_root` (default `~/agents/worktrees`) | One git worktree per issue |
 
 ## Safety
