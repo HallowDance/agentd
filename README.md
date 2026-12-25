@@ -14,8 +14,22 @@ One user-level GitHub Project holds cards from any repo. Its `Status` field must
 | Ready | Go: start a new task, or resume with your new comments |
 | In progress | An agent is running (set by the daemon) |
 | Needs input | The agent asked questions on the issue. Reply there and it resumes on its own |
-| In review | PR open. Comment on the PR, then write `AGENT GO` (or move the card to Ready) to iterate |
+| In review | PR open; the issue gets a comment linking it. Comment on the PR, then write `AGENT GO` (or move the card to Ready) to iterate |
 | Done | Merge the PR; the daemon removes the worktree |
+
+### Model per card
+
+Add an optional single-select field named `Model` to the board, with options such as `Sonnet` and `Opus`. A card's
+value (lowercased) goes to `claude --model`, ahead of the repo's and the global `model`; cards without a value use
+those as before. It is read at every launch and resume, so changing it applies from the next run. Codex ignores it and
+uses `codex_model`.
+
+```sh
+gh project field-create <N> --owner <you> --name Model --data-type SINGLE_SELECT --single-select-options "Sonnet,Opus"
+```
+
+To see it on the cards, enable the field in the board view's settings. The built-in "Linked pull requests" field shows
+each card's PR there too.
 
 ### Review rounds
 
