@@ -21,8 +21,12 @@ import json
 import logging
 import os
 import re
+import secrets
+import socket
+import socketserver
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -40,8 +44,9 @@ STATUSES = ["Backlog", "Ready", "In progress", "Needs input", "In review", "Done
 PARKED = {"review": "In review", "waiting": "Needs input"}  # task phase -> card status
 
 # Always denied, on top of the per-repo lists: the daemon pushes, never the agent,
-# and agents must not touch services running from the source checkouts.
-BASE_DISALLOWED = ["Bash(git push:*)", "Bash(systemctl:*)", "Bash(sudo:*)"]
+# agents must not touch services running from the source checkouts, and they fetch through the
+# fetch_base tool, which serializes fetches per clone.
+BASE_DISALLOWED = ["Bash(git push:*)", "Bash(git fetch:*)", "Bash(systemctl:*)", "Bash(sudo:*)"]
 AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
 # Error text an agent prints when its plan's usage runs out (as opposed to a real failure).
 # Notification event -> (emoji, label) for the Telegram message's first line.
@@ -57,7 +62,8 @@ You are in a git worktree on branch {branch}. Nobody is watching the terminal.
 - Read AGENTS.md / CLAUDE.md / README first and follow the repo's conventions.
 - If the issue is ambiguous, or a decision is genuinely the owner's, stop and ask instead of guessing.
 - Commit your work on the current branch with clear messages. Do not add Co-Authored-By trailers.
-- Keep the branch linear on top of origin/{base}. To pick up newer {base}: `git fetch origin {base} && git rebase origin/{base}`.
+- Keep the branch linear on top of origin/{base}: rebase onto `origin/{base}`, which the daemon fetches before each of
+  your turns. Call the `fetch_base` tool for a newer one, never `git fetch`.
   Never merge {base} into the branch, and don't re-create commits that are already on {base}.
 - Do not push, switch branches, touch other checkouts, or restart services. The daemon pushes and opens the PR.
 - Run the project's build/tests when they exist and say what you ran.
@@ -73,7 +79,7 @@ Check `git status`, `git diff` and `git log origin/{base}..HEAD` to see what it 
 
 REBASE = """\
 Before I push, the branch must sit on top of the latest origin/{base}, but `git rebase origin/{base}` stops on
-conflicts ({base} moved on since you started). Run `git fetch origin {base} && git rebase origin/{base}`, resolve each
+conflicts ({base} moved on since you started). origin/{base} is freshly fetched: run `git rebase origin/{base}`, resolve each
 conflict keeping the intent of both sides, `git rebase --continue`, re-run the project's checks, then end with DONE:
 as before. Don't merge {base} into the branch."""
 
@@ -137,6 +143,165 @@ def utcnow():
 
 def parse_ts(s):
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def git_common_dir(path):
+    """The git directory shared by a clone and all its worktrees."""
+    return sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=path).strip()
+
+
+# --- coordination channel ----------------------------------------------------
+# The daemon serves newline-delimited JSON-RPC 2.0 on a Unix socket; `agentd mcp` is the stdio MCP server each
+# agent runs, and forwards its tool calls there. Every request carries `protocol` and the run's `token` in params.
+
+PROTOCOL = 1
+TOOLS = [{"name": "fetch_base",
+          "description": "Fetch the task's base branch from origin, so origin/<base> is current, and return its commit. "
+                         "Use this instead of `git fetch`: fetches of one clone are serialized, and calls that overlap "
+                         "share one fetch.",
+          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}}]
+
+
+def socket_path():
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    return Path(rt) / "agentd.sock" if rt else STATE_DIR / "agentd.sock"
+
+
+def rpc_error(rid, code, message):
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
+
+
+class Coord:
+    """The daemon's side of the channel: run tokens, the per-clone fetch lock, and the socket server.
+
+    `settings` returns the current config (it is re-read on every poll)."""
+
+    UNKNOWN_TOKEN, UNSUPPORTED_PROTOCOL, FAILED = -32001, -32002, -32000
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.lock = threading.Lock()
+        self.tokens = {}  # token -> the task it was minted for; only in memory, so a restart kills them all
+        self.fetch_locks = {}  # git common dir -> lock held while fetching
+        self.fetched = {}  # (common dir, base) -> (monotonic time the last fetch ended, its error or None)
+        self.server = self.path = None
+        self.methods = {"fetch_base": self.fetch_base}
+
+    # --- tokens ---
+
+    def mint(self, t):
+        """A token for one agent run on task `t`; every request made with it is scoped to that task."""
+        token = secrets.token_urlsafe(32)
+        with self.lock:
+            self.tokens[token] = {"key": t["key"], "repo": t["repo"], "worktree": t["worktree"], "base": t["base"]}
+        return token
+
+    def revoke(self, token):
+        with self.lock:
+            self.tokens.pop(token, None)
+
+    # --- fetch ---
+
+    def fetch(self, common_dir, base):
+        """`git fetch origin <base>` for the clone whose git dir is `common_dir`, one fetch at a time per clone.
+
+        Single-flight: a caller that arrives while a fetch runs waits for it and shares its result, and a fetch that
+        succeeded in the last `fetch_coalesce_seconds` counts as fresh, so N callers at once cost one fetch."""
+        asked = time.monotonic()
+        with self.lock:
+            lock = self.fetch_locks.setdefault(common_dir, threading.Lock())
+        with lock:
+            done, error = self.fetched.get((common_dir, base), (None, None))
+            window = float(self.settings().get("fetch_coalesce_seconds", 20))
+            if done is not None and (done >= asked or (not error and time.monotonic() - done < window)):
+                if error:
+                    raise RuntimeError(error)
+                return
+            try:
+                sh(["git", "--git-dir", common_dir, "fetch", "origin", base])
+            except RuntimeError as e:
+                self.fetched[common_dir, base] = (time.monotonic(), str(e))
+                raise
+            self.fetched[common_dir, base] = (time.monotonic(), None)
+
+    def fetch_base(self, task, params):
+        cd = git_common_dir(task["worktree"])
+        self.fetch(cd, task["base"])
+        commit = sh(["git", "--git-dir", cd, "rev-parse", f"refs/remotes/origin/{task['base']}"]).strip()
+        return {"ref": f"origin/{task['base']}", "commit": commit}
+
+    # --- rpc ---
+
+    def handle(self, req):
+        """One JSON-RPC request -> its response (None for a notification)."""
+        if not isinstance(req, dict) or req.get("jsonrpc") != "2.0" or not isinstance(req.get("method"), str):
+            return rpc_error(req.get("id") if isinstance(req, dict) else None, -32600, "invalid request")
+        if "id" not in req:
+            return None
+        rid, params = req["id"], req.get("params")
+        if not isinstance(params, dict):
+            return rpc_error(rid, -32602, "params must be an object")
+        if params.get("protocol") != PROTOCOL:
+            return rpc_error(rid, self.UNSUPPORTED_PROTOCOL,
+                             f"unsupported protocol {params.get('protocol')!r}; this daemon speaks {PROTOCOL}")
+        method = self.methods.get(req["method"])
+        if method is None:
+            return rpc_error(rid, -32601, f"unknown method {req['method']!r}")
+        with self.lock:
+            task = self.tokens.get(params.get("token"))
+        if task is None:
+            return rpc_error(rid, self.UNKNOWN_TOKEN, "unknown or expired token")
+        try:
+            return {"jsonrpc": "2.0", "id": rid, "result": method(task, params)}
+        except Exception as e:
+            log.warning("%s: %s failed: %s", task["key"], req["method"], e)
+            return rpc_error(rid, self.FAILED, str(e)[-1500:])
+
+    def serve(self, path):
+        """Listen on the Unix socket `path` (mode 0600) in a background thread."""
+        path = Path(path)
+        if path.exists():
+            with socket.socket(socket.AF_UNIX) as s:
+                try:
+                    s.connect(str(path))
+                except OSError:
+                    path.unlink()  # left behind by a daemon that died
+                else:
+                    raise SystemExit(f"another agentd is listening on {path}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        old = os.umask(0o177)
+        try:
+            self.server = socketserver.ThreadingUnixStreamServer(str(path), _Conn)
+        finally:
+            os.umask(old)
+        self.server.daemon_threads = True
+        self.server.coord, self.path = self, path
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.path.unlink(missing_ok=True)
+            self.server = None
+
+
+class _Conn(socketserver.StreamRequestHandler):
+    """One client connection: a request per line, a response per line."""
+
+    def handle(self):
+        for line in self.rfile:
+            if not line.strip():
+                continue
+            try:
+                req = json.loads(line)
+            except ValueError:
+                resp = rpc_error(None, -32700, "parse error")
+            else:
+                resp = self.server.coord.handle(req)
+            if resp is not None:
+                self.wfile.write(json.dumps(resp).encode() + b"\n")
+                self.wfile.flush()
 
 
 class Board:
@@ -220,6 +385,8 @@ class Daemon:
         self.db.execute("create table if not exists limits(agent text primary key, until text)")
         self.lock = threading.Lock()
         self.running = {}
+        self.coord = Coord(lambda: self.cfg)
+        self.coord.serve(socket_path())
 
     # --- state ---------------------------------------------------------------
 
@@ -501,7 +668,7 @@ class Daemon:
         if not rc.get("base") and subprocess.run(head, cwd=src, capture_output=True).returncode:
             sh(["git", "remote", "set-head", "origin", "--auto"], cwd=src)
         base = rc.get("base") or sh(head, cwd=src).strip().removeprefix("origin/")
-        sh(["git", "fetch", "origin", base], cwd=src)
+        self.coord.fetch(git_common_dir(src), base)
         slug = re.sub(r"[^a-z0-9]+", "-", issue["title"].lower()).strip("-")[:40]
         branch = f"agent/{issue['number']}-{slug}"
         wt = self.root / f"{repo.split('/')[1]}-{issue['number']}"
@@ -609,19 +776,39 @@ class Daemon:
         return prompt
 
     def run_agent(self, agent, t, prompt, session):
-        """Run one agent turn -> (final message, session id). Raises LimitHit when the agent is out of usage."""
-        return (self.run_codex if agent == "codex" else self.run_claude)(t, prompt, session)
+        """Run one agent turn -> (final message, session id). Raises LimitHit when the agent is out of usage.
 
-    def run_claude(self, t, prompt, session):
+        origin/<base> is fetched first, and the turn gets a fresh token for the agentd MCP server."""
+        try:
+            self.coord.fetch(git_common_dir(t["worktree"]), t["base"])
+        except RuntimeError as e:  # a stale origin/<base> is no reason to skip the turn
+            log.warning("%s: fetch before the turn failed: %s", t["key"], e)
+        token = self.coord.mint(t)
+        try:
+            return (self.run_codex if agent == "codex" else self.run_claude)(t, prompt, session, token)
+        finally:
+            self.coord.revoke(token)
+
+    @staticmethod
+    def mcp_server(token, path):
+        """How an agent starts `agentd mcp`, as an MCP server config."""
+        return {"command": sys.executable, "args": [os.path.realpath(__file__), "mcp"],
+                "env": {"AGENTD_TOKEN": token, "AGENTD_SOCKET": str(path)}}
+
+    def run_claude(self, t, prompt, session, token):
         rc = self.repo_conf(t["repo"])
         settings = {"disableAllHooks": True, "includeCoAuthoredBy": False}
+        mcp = STATE_DIR / f"mcp-{re.sub(r'[^A-Za-z0-9]+', '-', t['key'])}.json"
+        fd = os.open(mcp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"mcpServers": {"agentd": self.mcp_server(token, self.coord.path)}}, f)
         args = ["claude", "-p", prompt, "--output-format", "json",
                 "--permission-mode", rc.get("permission_mode", self.cfg.get("permission_mode", "auto")),
-                "--settings", json.dumps(settings),
+                "--settings", json.dumps(settings), "--mcp-config", str(mcp),
                 "--append-system-prompt", SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"]),
-                "--disallowedTools", *BASE_DISALLOWED, *rc.get("disallowed_tools", [])]
-        if rc.get("allowed_tools"):
-            args += ["--allowedTools", *rc["allowed_tools"]]
+                "--disallowedTools", *BASE_DISALLOWED, *rc.get("disallowed_tools", []),
+                "--allowedTools", "mcp__agentd__*", *rc.get("allowed_tools", [])]
         if model := t["model"] or rc.get("model", self.cfg.get("model")):  # the card's Model field wins
             args += ["--model", model]
         if session:
@@ -632,8 +819,11 @@ class Daemon:
             self.put(t["key"], session=session, agent="claude")
             args += ["--session-id", session]
         timeout = 60 * rc.get("timeout_minutes", self.cfg.get("timeout_minutes", 60))
-        r = subprocess.run(args, cwd=t["worktree"], capture_output=True, text=True,
-                           timeout=timeout, stdin=subprocess.DEVNULL)
+        try:
+            r = subprocess.run(args, cwd=t["worktree"], capture_output=True, text=True,
+                               timeout=timeout, stdin=subprocess.DEVNULL)
+        finally:
+            mcp.unlink(missing_ok=True)
         try:
             out = json.loads(r.stdout)
         except json.JSONDecodeError:
@@ -649,12 +839,12 @@ class Daemon:
         if LIMIT_RE.search(msg):
             raise LimitHit(msg.strip()[-500:], reset_time(msg, self.cfg.get("limit_cooldown_minutes", 60)))
 
-    def run_codex(self, t, prompt, session):
+    def run_codex(self, t, prompt, session, token):
         """`codex exec` in a workspace-write sandbox: it can write only the worktree, the repo's .git and
         `codex_writable_roots`. It runs without the user's exec-policy rules, whose "allow" entries
         would let commands skip the sandbox."""
         rc = self.repo_conf(t["repo"])
-        git_dir = sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=t["worktree"]).strip()
+        git_dir = git_common_dir(t["worktree"])
         roots = [git_dir, *(os.path.expanduser(p) for p in self.opt(rc, "codex_writable_roots", []))]
         net = "true" if self.opt(rc, "codex_network", True) else "false"
         last = STATE_DIR / f"codex-{re.sub(r'[^A-Za-z0-9]+', '-', t['key'])}.txt"
@@ -662,6 +852,11 @@ class Daemon:
                  "-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"',
                  "-c", f"sandbox_workspace_write.network_access={net}",
                  "-c", f"sandbox_workspace_write.writable_roots={json.dumps(roots)}"]
+        mcp = self.mcp_server(token, self.coord.path)
+        flags += ["-c", f"mcp_servers.agentd.command={json.dumps(mcp['command'])}",
+                  "-c", f"mcp_servers.agentd.args={json.dumps(mcp['args'])}",
+                  "-c", "mcp_servers.agentd.tool_timeout_sec=600",  # a fetch_base may wait behind another fetch
+                  *(x for k, v in mcp["env"].items() for x in ("-c", f"mcp_servers.agentd.env.{k}={json.dumps(v)}"))]
         if model := self.opt(rc, "codex_model"):
             flags += ["-m", model]
         if session:
@@ -697,7 +892,7 @@ class Daemon:
         """Put the branch on top of the latest origin/<base>; rebasing also drops merge commits and commits
         already upstream. False (rebase aborted) on conflicts."""
         wt, base = t["worktree"], t["base"]
-        sh(["git", "fetch", "origin", base], cwd=wt)
+        self.coord.fetch(git_common_dir(wt), base)
         merges = sh(["git", "rev-list", "--merges", f"origin/{base}..HEAD"], cwd=wt).strip()
         on_top = subprocess.run(["git", "merge-base", "--is-ancestor", f"origin/{base}", "HEAD"], cwd=wt).returncode == 0
         if on_top and not merges:
@@ -769,10 +964,67 @@ class Daemon:
             time.sleep(poll)
 
 
+def tool_result(text, error=False):
+    return {"content": [{"type": "text", "text": text}], "isError": error}
+
+
+def daemon_call(path, token, method, arguments):
+    """Forward one tool call to the daemon -> an MCP tool result; an unreachable daemon is an error result."""
+    req = {"jsonrpc": "2.0", "id": 1, "method": method, "params": {**arguments, "protocol": PROTOCOL, "token": token}}
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(600)
+            s.connect(path)
+            s.sendall(json.dumps(req).encode() + b"\n")
+            resp = json.loads(s.makefile("rb").readline())
+    except (OSError, ValueError) as e:
+        return tool_result(f"agentd daemon unreachable at {path}: {e}", error=True)
+    if "error" in resp:
+        return tool_result(f"agentd: {resp['error'].get('message')}", error=True)
+    return tool_result(json.dumps(resp.get("result")))
+
+
+def mcp():
+    """`agentd mcp`: a stdio MCP server (one JSON-RPC message per line) that forwards tool calls to the daemon.
+    It keeps no state; AGENTD_TOKEN and AGENTD_SOCKET come from the agent's MCP config."""
+    token, path = os.environ.get("AGENTD_TOKEN", ""), os.environ.get("AGENTD_SOCKET") or str(socket_path())
+
+    def send(msg):
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            send(rpc_error(None, -32700, "parse error"))
+            continue
+        if not isinstance(msg, dict) or "id" not in msg or "method" not in msg:
+            continue  # notifications (notifications/initialized, cancellations) need no answer
+        rid, method, params = msg["id"], msg["method"], msg.get("params") or {}
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
+                "serverInfo": {"name": "agentd", "version": str(PROTOCOL)}}})
+        elif method == "ping":
+            send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}})
+        elif method == "tools/call":
+            send({"jsonrpc": "2.0", "id": rid,
+                  "result": daemon_call(path, token, params.get("name"), params.get("arguments") or {})})
+        else:
+            send(rpc_error(rid, -32601, f"unknown method {method!r}"))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["run", "once", "status"], nargs="?", default="run")
+    ap.add_argument("cmd", choices=["run", "once", "status", "mcp"], nargs="?", default="run")
     a = ap.parse_args()
+    if a.cmd == "mcp":
+        return mcp()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     cfg = tomllib.loads(CONFIG.read_text())
     if a.cmd == "status":
@@ -791,6 +1043,7 @@ def main():
         d.tick()
         for th in list(d.running.values()):
             th.join()
+        d.coord.close()
     else:
         d.run()
 
