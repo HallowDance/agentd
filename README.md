@@ -15,7 +15,7 @@ One user-level GitHub Project holds cards from any repo. Its `Status` field must
 | In progress | An agent is running (set by the daemon) |
 | Needs input | The agent asked questions on the issue. Reply there and it resumes on its own |
 | In review | PR open; the issue gets a comment linking it. Comment on the PR, then write `AGENT GO` (or move the card to Ready) to iterate |
-| Done | Merge the PR; the daemon removes the worktree |
+| Done | Merge the PR; the daemon removes the worktree. Closing the issue or merging the PR moves the card here too |
 
 ### Model per card
 
@@ -36,7 +36,7 @@ each card's PR there too.
 Comment on the PR or its issue as much as you like. When the round is complete, write `AGENT GO` (all caps, as whole
 words) in a comment, review or inline comment and the agent resumes on the next poll with every comment since its last
 run; you don't need to move the card. Change the word with `review_codeword`, or set `review_auto_resume = false` and
-move the card to **Ready** by hand (that always works). Nothing happens once the PR is merged or closed. Comments posted
+move the card to **Ready** by hand (that always works). A merged PR moves the card to Done. A PR closed without merging moves it to Needs input, and the next round opens a new PR. Comments posted
 under your account by other tools (e.g. your own Claude sessions using `gh`) count as yours, so keep the word out of them.
 
 ### Epics
@@ -56,6 +56,9 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
 - New task: creates the worktree `~/agents/worktrees/<repo>-<n>` on the branch `agent/<n>-<slug>` from `origin/<default branch>`, then runs `claude -p` headless with the issue as the prompt.
 - The agent commits locally and ends with `DONE:` or `NEEDS_INPUT:`. On `DONE:` the daemon pushes and opens (or updates) the PR with `Closes #n`.
 - The agent's session ID is stored in `~/.local/state/agentd/agentd.db`, so feedback rounds resume the same conversation.
+  Claude's ID is saved before the run starts: after a daemon restart or a timeout, the task resumes that session
+  (a restart puts its card back in Ready on its own). Codex reports its ID only at the end, so an interrupted Codex
+  task is parked in Needs input.
 - Only comments by `owner` count as feedback. Daemon comments carry the `🤖 **agentd**` marker and are skipped.
 - Agents always run without user hooks and without Co-Authored-By trailers. `git push`, `systemctl` and `sudo` are denied.
 
