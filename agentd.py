@@ -8,7 +8,7 @@ Card flow (Status field):
   Ready        -> daemon picks it up (fresh task, or resume with new feedback)
   In progress  -> agent running in a worktree on branch agent/<n>-<slug>
   Needs input  -> agent asked questions on the issue; your reply resumes it
-  In review    -> PR open; comment on it, and end your round with AGENT GO (or move the card to Ready)
+  In review    -> PR open (linked on the issue); comment on it, and end your round with AGENT GO (or move the card to Ready)
   Done         -> worktree removed
 
 An issue with sub-issues is an Epic and gets no agent of its own. Ready moves it to In progress and
@@ -153,6 +153,7 @@ class Board:
         pageInfo { hasNextPage endCursor }
         nodes { id
           fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+          model: fieldValueByName(name: "Model") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
           content { __typename ... on Issue { number title body repository { nameWithOwner }
             subIssues(first: 50) { nodes { id number title state repository { nameWithOwner } } } } } } } } } }"""
 
@@ -169,6 +170,7 @@ class Board:
                 items.append({"id": n["id"], "status": (n.get("fieldValueByName") or {}).get("name"),
                               "content": {"type": c.get("__typename"), "number": c.get("number"),
                                           "title": c.get("title"), "body": c.get("body"),
+                                          "model": (n.get("model") or {}).get("name"),
                                           "repository": (c.get("repository") or {}).get("nameWithOwner", ""),
                                           "subs": [{"id": s["id"], "number": s["number"], "title": s["title"],
                                                     "open": s["state"] == "OPEN",
@@ -205,10 +207,11 @@ class Daemon:
             key text primary key, repo text, number int, item_id text, title text,
             branch text, worktree text, base text, session text, pr int,
             phase text, since text)""")
-        try:  # databases from before the Codex fallback
-            self.db.execute("alter table tasks add column agent text")
-        except sqlite3.OperationalError:
-            pass
+        for col in ("agent", "model"):  # databases from before the Codex fallback / the Model field
+            try:
+                self.db.execute(f"alter table tasks add column {col} text")
+            except sqlite3.OperationalError:
+                pass
         self.db.execute("create table if not exists limits(agent text primary key, until text)")
         self.lock = threading.Lock()
         self.running = {}
@@ -266,27 +269,29 @@ class Daemon:
                          "Move the card to **Ready** to resume.")
             self.board.set_status(t["item_id"], "Needs input")
             self.put(t["key"], phase="waiting")
+            self.notify(f"{t['key']} interrupted by a restart")
 
     # --- github --------------------------------------------------------------
 
     def comment(self, repo, number, body):
         sh(["gh", "issue", "comment", str(number), "-R", repo, "--body", f"{MARK}\n\n{body}"])
 
-    def notify(self, msg):
+    def notify(self, msg, url=None):
         cmd = self.cfg.get("notify_cmd", ["notify-send", "agentd"])
         if cmd:
             subprocess.run([*cmd, msg], capture_output=True)
         tg = self.cfg.get("telegram")
         if tg:
-            threading.Thread(target=self.telegram, args=(tg, msg), daemon=True).start()
+            threading.Thread(target=self.telegram, args=(tg, msg, url), daemon=True).start()
 
     @staticmethod
-    def telegram(tg, msg):
-        """Send `msg` to a Telegram chat through the Bot API, with a link to the issue its key names."""
+    def telegram(tg, msg, url=None):
+        """Send `msg` to a Telegram chat through the Bot API, with `url` or else a link to the issue its key names."""
         try:
             token = Path(tg.get("token_file", "~/.config/agentd/telegram-token")).expanduser().read_text().strip()
             m = re.match(r"(\S+/\S+)#(\d+)", msg)
-            text = f"{msg}\nhttps://github.com/{m[1]}/issues/{m[2]}" if m else msg
+            url = url or (m and f"https://github.com/{m[1]}/issues/{m[2]}")
+            text = f"{msg}\n{url}" if url else msg
             data = urllib.parse.urlencode({"chat_id": tg["chat_id"], "text": text}).encode()
             urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=15).close()
         except Exception as e:  # never let a notification stop the daemon
@@ -403,7 +408,8 @@ class Daemon:
                      "The next sub-issue follows once it is closed.")
 
     def launch(self, key, repo, issue, item_id, feedback):
-        log.info("launching %s (%s)", key, "resume" if feedback is not None else "new")
+        log.info("launching %s (%s%s)", key, "resume" if feedback is not None else "new",
+                 f", model {issue['model']}" if issue.get("model") else "")
         th = threading.Thread(target=self.job, args=(key, repo, issue, item_id, feedback), daemon=True)
         self.running[key] = th
         th.start()
@@ -485,7 +491,7 @@ class Daemon:
             else:
                 t = self.prepare(key, repo, issue, item_id)
                 session, prompt = None, self.fresh_prompt(issue, t, feedback)
-            self.put(key, since=started)
+            self.put(key, since=started, model=(issue.get("model") or "").lower() or None)
             while True:
                 try:
                     result, session = self.run_agent(agent, self.get(key), prompt, session)
@@ -555,7 +561,7 @@ class Daemon:
                 "--disallowedTools", *BASE_DISALLOWED, *rc.get("disallowed_tools", [])]
         if rc.get("allowed_tools"):
             args += ["--allowedTools", *rc["allowed_tools"]]
-        if model := rc.get("model", self.cfg.get("model")):
+        if model := t["model"] or rc.get("model", self.cfg.get("model")):  # the card's Model field wins
             args += ["--model", model]
         if session:
             args += ["--resume", session]
@@ -661,9 +667,10 @@ class Daemon:
                 url = sh(["gh", "pr", "create", "-R", repo, "--head", t["branch"], "--base", t["base"],
                           "--title", t["title"], "--body", f"Closes #{n}\n\n{summary}\n\n---\n{MARK}"]).strip()
                 self.put(key, pr=int(url.rstrip("/").rsplit("/", 1)[1]))
+                self.comment(repo, n, f"Opened {url} for review.")
             self.board.set_status(t["item_id"], "In review")
             self.put(key, phase="review")
-            self.notify(f"{key} ready for review")
+            self.notify(f"{key} ready for review", f"https://github.com/{repo}/pull/{self.get(key)['pr']}")
         elif result.startswith("NEEDS_INPUT:"):
             self.park(t, result.removeprefix("NEEDS_INPUT:").strip() + "\n\n_Reply here and I'll continue._")
         else:
@@ -685,6 +692,7 @@ class Daemon:
             log.warning("keeping %s: %s", t["worktree"], r.stderr.strip())
         self.put(t["key"], phase="done")
         log.info("cleaned up %s", t["key"])
+        self.notify(f"{t['key']} done")
 
     def run(self):
         self.recover()
@@ -706,8 +714,8 @@ def main():
     if a.cmd == "status":
         db = sqlite3.connect(STATE_DIR / "agentd.db")
         cols = {r[1] for r in db.execute("pragma table_info(tasks)")}
-        agent = "agent" if "agent" in cols else "null"
-        for row in db.execute(f"select key, phase, pr, branch, {agent} from tasks order by key"):
+        agent, model = ("agent" if "agent" in cols else "null"), ("model" if "model" in cols else "null")
+        for row in db.execute(f"select key, phase, pr, branch, {agent}, {model} from tasks order by key"):
             print(*row, sep="\t")
         if db.execute("select 1 from sqlite_master where name='limits'").fetchone():
             for agent, until in db.execute("select agent, until from limits"):
