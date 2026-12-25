@@ -17,8 +17,17 @@ sys.path.insert(0, str(ROOT))
 import agentd  # noqa: E402
 
 
+COORDS = []
+
+
 def coord(window=20):
-    return agentd.Coord(lambda: {"fetch_coalesce_seconds": window})
+    COORDS.append(agentd.Coord(lambda: {"fetch_coalesce_seconds": window}))
+    return COORDS[-1]
+
+
+def tearDownModule():
+    for c in COORDS:
+        c.close()
 
 
 class FakeGit:
@@ -179,7 +188,7 @@ class RpcTest(unittest.TestCase):
 
     def test_unknown_method_and_protocol(self):
         token = self.c.mint(TASK)
-        self.assertEqual(self.c.handle(req("peers", token=token))["error"]["code"], -32601)
+        self.assertEqual(self.c.handle(req("lock", token=token))["error"]["code"], -32601)
         bad = req(token=token)
         bad["params"]["protocol"] = 2
         self.assertEqual(self.c.handle(bad)["error"]["code"], agentd.Coord.UNSUPPORTED_PROTOCOL)
@@ -233,7 +242,8 @@ class ShimTest(unittest.TestCase):
         self.assertEqual(sorted(out), [1, 2, 3])
         self.assertEqual(out[1]["result"]["protocolVersion"], "2025-06-18")
         self.assertIn("tools", out[1]["result"]["capabilities"])
-        self.assertEqual([t["name"] for t in out[2]["result"]["tools"]], ["fetch_base"])
+        self.assertEqual([t["name"] for t in out[2]["result"]["tools"]],
+                         ["fetch_base", "peers", "claim", "release", "note", "notes"])
         call = out[3]["result"]
         self.assertFalse(call["isError"], call)
         self.assertEqual(json.loads(call["content"][0]["text"]), {"ref": "origin/main", "commit": self.head})
