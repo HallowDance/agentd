@@ -20,6 +20,10 @@ notify_cmd = ["notify-send", "agentd"]   # [] disables desktop notifications
 # search_roots = ["~"]           # where to look for local clones of the board's repos
 # clone_root = "~/agents/repos"  # repos with no local clone are cloned here
 
+# [telegram]   # also send each notification to a Telegram chat (see README)
+# chat_id = 123456789
+# token_file = "~/.config/agentd/telegram-token"   # bot token from @BotFather; keep it chmod 600
+
 # Optional per-repo settings. Repos without a table still work; they use the
 # clone found under search_roots. `path` picks a specific local clone.
 [repos."your-github-login/some-repo"]

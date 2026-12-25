@@ -25,6 +25,8 @@ import subprocess
 import threading
 import time
 import tomllib
+import urllib.parse
+import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -274,6 +276,21 @@ class Daemon:
         cmd = self.cfg.get("notify_cmd", ["notify-send", "agentd"])
         if cmd:
             subprocess.run([*cmd, msg], capture_output=True)
+        tg = self.cfg.get("telegram")
+        if tg:
+            threading.Thread(target=self.telegram, args=(tg, msg), daemon=True).start()
+
+    @staticmethod
+    def telegram(tg, msg):
+        """Send `msg` to a Telegram chat through the Bot API, with a link to the issue its key names."""
+        try:
+            token = Path(tg.get("token_file", "~/.config/agentd/telegram-token")).expanduser().read_text().strip()
+            m = re.match(r"(\S+/\S+)#(\d+)", msg)
+            text = f"{msg}\nhttps://github.com/{m[1]}/issues/{m[2]}" if m else msg
+            data = urllib.parse.urlencode({"chat_id": tg["chat_id"], "text": text}).encode()
+            urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=15).close()
+        except Exception as e:  # never let a notification stop the daemon
+            log.warning("telegram notification failed: %s", e)
 
     def feedback(self, t, review=False):
         """Owner comments on the issue and PR posted since the agent's last run.
