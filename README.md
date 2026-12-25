@@ -71,9 +71,9 @@ an agent could still run `git push`. Set `codex_network = false` for repos that 
 - [GitHub CLI](https://cli.github.com/) (`gh`), logged in with the `project` scope
 - [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`), logged in
 - Optional: [Codex CLI](https://github.com/openai/codex) (`codex`), logged in, for the fallback
-- Optional: `notify-send` for desktop notifications, systemd for running it as a user service
+- Optional: `notify-send` for desktop notifications, a Telegram bot for phone notifications, systemd for running it as a user service
 
-agentd stores no credentials of its own. It runs `gh`, `claude` and `codex`, which use their own logins.
+agentd stores no credentials of its own, apart from the optional Telegram bot token. It runs `gh`, `claude` and `codex`, which use their own logins.
 
 ## Setup
 
@@ -121,6 +121,26 @@ agentd stores no credentials of its own. It runs `gh`, `claude` and `codex`, whi
    ```
 
    The unit runs `~/.local/bin/agentd`. User services get a minimal `PATH`, so if `gh` or `claude` aren't in `/usr/bin` or `/usr/local/bin`, add a line such as `Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin` under `[Service]`. To keep the service running after you log out, run `loginctl enable-linger`.
+
+7. **Optional: get notifications on your phone (Telegram).** Every desktop notification (ready for review, needs
+   input, failed, done, waiting for usage) can also go to a Telegram chat, with a link to the issue.
+
+   1. In Telegram, message [@BotFather](https://t.me/BotFather), send `/newbot` and follow the prompts. Save the token
+      it gives you: `install -m 600 /dev/null ~/.config/agentd/telegram-token`, then paste the token into that file.
+   2. Send any message to your new bot, then find your chat id:
+
+      ```sh
+      curl -s "https://api.telegram.org/bot$(cat ~/.config/agentd/telegram-token)/getUpdates" | grep -o '"chat":{"id":[0-9-]*'
+      ```
+
+   3. Add the table to the config, above the `[repos.…]` tables. The config is re-read on every poll, so no restart is
+      needed once the daemon runs a version with Telegram support.
+
+      ```toml
+      [telegram]
+      chat_id = 123456789
+      # token_file = "~/.config/agentd/telegram-token"   # the default
+      ```
 
 ## Files
 
