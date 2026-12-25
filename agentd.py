@@ -154,7 +154,7 @@ class Board:
         nodes { id
           fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
           model: fieldValueByName(name: "Model") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-          content { __typename ... on Issue { number title body repository { nameWithOwner }
+          content { __typename ... on Issue { number title body state repository { nameWithOwner }
             subIssues(first: 50) { nodes { id number title state repository { nameWithOwner } } } } } } } } } }"""
 
     def items(self):
@@ -170,7 +170,7 @@ class Board:
                 items.append({"id": n["id"], "status": (n.get("fieldValueByName") or {}).get("name"),
                               "content": {"type": c.get("__typename"), "number": c.get("number"),
                                           "title": c.get("title"), "body": c.get("body"),
-                                          "model": (n.get("model") or {}).get("name"),
+                                          "model": (n.get("model") or {}).get("name"), "state": c.get("state"),
                                           "repository": (c.get("repository") or {}).get("nameWithOwner", ""),
                                           "subs": [{"id": s["id"], "number": s["number"], "title": s["title"],
                                                     "open": s["state"] == "OPEN",
@@ -262,9 +262,15 @@ class Daemon:
         return (t["agent"] or "claude") if t and t["session"] else None
 
     def recover(self):
-        """Tasks that were running when the daemon died get parked for the owner."""
+        """Tasks that were running when the daemon died go back to Ready when their session can be resumed
+        (Claude's id is saved before the run starts); the rest (Codex, whose id comes at the end) are parked."""
         for t in self.db.execute("select * from tasks where phase='running'").fetchall():
             log.warning("recovering interrupted task %s", t["key"])
+            if self.session_agent(t) == "claude" and t["worktree"] and Path(t["worktree"]).exists():
+                self.comment(t["repo"], t["number"], "The daemon restarted while I was working. I'll pick up where I left off.")
+                self.board.set_status(t["item_id"], "Ready")
+                self.put(t["key"], phase="interrupted")
+                continue
             self.comment(t["repo"], t["number"], "The daemon restarted while I was working. "
                          "Move the card to **Ready** to resume.")
             self.board.set_status(t["item_id"], "Needs input")
@@ -332,7 +338,7 @@ class Daemon:
 
     def tick(self):
         # Re-read the config so new repos and limits apply without a restart
-        # (a restart would park every running agent).
+        # (a restart interrupts every running agent).
         try:
             self.cfg = tomllib.loads(CONFIG.read_text())
             self.repos = self.cfg.get("repos", {})
@@ -353,6 +359,13 @@ class Daemon:
                     self.epic(key, repo, c, it, t, cards)
                 elif status == "Done" and t and t["phase"] != "done":
                     self.cleanup(t)
+                continue
+            if t and t["phase"] not in ("done", "epic") and c.get("state") == "CLOSED" and status != "Done":
+                log.info("%s was closed; moving the card to Done", key)
+                self.board.set_status(it["id"], "Done")
+                self.cleanup(t)
+                continue
+            if status == "In review" and t and t["phase"] == "review" and t["pr"] and self.pr_closed(t, it["id"]):
                 continue
             if status == "Ready" and not full:
                 if not self.pick(repo, self.session_agent(t)):
@@ -375,6 +388,21 @@ class Daemon:
                 # "Pull request linked to issue" workflow). Put it back.
                 log.info("restoring %s to %s", key, PARKED[t["phase"]])
                 self.board.set_status(it["id"], PARKED[t["phase"]])
+
+    def pr_closed(self, t, item_id):
+        """Handle a PR that is no longer open: merged -> Done; closed unmerged -> Needs input, and the next DONE
+        opens a new PR. True when it was handled."""
+        state = gh_json("pr", "view", str(t["pr"]), "-R", t["repo"], "--json", "state")["state"]
+        if state == "MERGED":
+            log.info("%s: PR #%s merged; moving the card to Done", t["key"], t["pr"])
+            self.board.set_status(item_id, "Done")
+            self.cleanup(t)
+        elif state == "CLOSED":
+            log.info("%s: PR #%s closed without merging", t["key"], t["pr"])
+            self.put(t["key"], pr=None)
+            self.park(t, f"PR #{t['pr']} was closed without merging. Reply here with what to change, or move the card "
+                         "to **Ready**, and I'll open a new PR.")
+        return state != "OPEN"
 
     def key(self, c):
         repo = c.get("repository", "")
@@ -483,8 +511,14 @@ class Daemon:
             if resumable and agent == self.session_agent(t):
                 self.put(key, item_id=item_id, phase="running")
                 session = t["session"]
-                prompt = ("New feedback from the owner:\n\n" + feedback) if feedback else \
-                    "The owner moved the card back to Ready without new comments. Re-check your work and finish."
+                if t["phase"] == "interrupted":
+                    prompt = ("The daemon restarted while you were working and stopped your last turn. Check `git status` "
+                              "and `git log` to see where you were, then continue the task.")
+                    if feedback:
+                        prompt += "\n\nNew feedback from the owner:\n\n" + feedback
+                else:
+                    prompt = ("New feedback from the owner:\n\n" + feedback) if feedback else \
+                        "The owner moved the card back to Ready without new comments. Re-check your work and finish."
             elif resumable:  # the session's agent is out of usage: another one takes over the worktree
                 self.put(key, item_id=item_id, phase="running")
                 session, prompt = None, self.fresh_prompt(issue, t, feedback)
@@ -492,11 +526,19 @@ class Daemon:
                 t = self.prepare(key, repo, issue, item_id)
                 session, prompt = None, self.fresh_prompt(issue, t, feedback)
             self.put(key, since=started, model=(issue.get("model") or "").lower() or None)
+            saved = self.get(key)["session"], self.get(key)["agent"]
             while True:
                 try:
                     result, session = self.run_agent(agent, self.get(key), prompt, session)
                     break
+                except RuntimeError as e:
+                    if not session or "No conversation found" not in str(e):
+                        raise
+                    log.warning("%s: session %s is gone; starting a new one in the worktree", key, session)
+                    session, prompt = None, self.fresh_prompt(issue, self.get(key), feedback)
                 except LimitHit as e:
+                    if session is None:  # the id saved for a run that never started
+                        self.put(key, session=saved[0], agent=saved[1])
                     self.set_limit(agent, e.until)
                     log.warning("%s: %s is out of usage until %s: %s", key, agent, e.until, e)
                     name, nxt = AGENT_NAMES[agent], self.pick(repo)
@@ -511,6 +553,7 @@ class Daemon:
                     self.comment(repo, n, f"{name} is out of usage until {self.when(e.until)}. "
                                  f"{AGENT_NAMES[nxt]} continues in the same worktree.")
                     agent, session, prompt = nxt, None, self.fresh_prompt(issue, self.get(key), feedback)
+                    self.put(key, session=None, agent=nxt)
             self.put(key, session=session, agent=agent)
             if result.startswith("DONE:") and not self.rebase(self.get(key)):
                 # One turn for the agent to resolve the conflicts itself.
@@ -566,7 +609,10 @@ class Daemon:
         if session:
             args += ["--resume", session]
         else:
-            args += ["--session-id", str(uuid.uuid4())]
+            # Save the id before the run, so a restart or timeout can resume the session.
+            session = str(uuid.uuid4())
+            self.put(t["key"], session=session, agent="claude")
+            args += ["--session-id", session]
         timeout = 60 * rc.get("timeout_minutes", self.cfg.get("timeout_minutes", 60))
         r = subprocess.run(args, cwd=t["worktree"], capture_output=True, text=True,
                            timeout=timeout, stdin=subprocess.DEVNULL)
