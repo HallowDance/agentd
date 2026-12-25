@@ -60,7 +60,36 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
   (a restart puts its card back in Ready on its own). Codex reports its ID only at the end, so an interrupted Codex
   task is parked in Needs input.
 - Only comments by `owner` count as feedback. Daemon comments carry the `🤖 **agentd**` marker and are skipped.
-- Agents always run without user hooks and without Co-Authored-By trailers. `git push`, `systemctl` and `sudo` are denied.
+- Agents always run without user hooks and without Co-Authored-By trailers. `git push`, `git fetch`, `systemctl` and `sudo` are denied.
+
+### Coordination
+
+Tasks on one repo share a git directory (worktrees of one clone), so two `git fetch`es at once can fail on the ref
+lock. The daemon and its agents coordinate through a channel the daemon owns:
+
+- **Socket.** The daemon listens on `$XDG_RUNTIME_DIR/agentd.sock` (or `~/.local/state/agentd/agentd.sock`), mode
+  0600. It speaks newline-delimited JSON-RPC 2.0, and every request carries `"protocol": 1` and a token in its params.
+  Unknown methods and protocol versions get a JSON-RPC error. Only one daemon can listen at a time.
+- **Tokens.** Each agent turn gets a random token, kept only in the daemon's memory. It maps to that task, and every
+  request made with it is scoped to the task's worktree and base branch. The token is revoked when the turn ends
+  (a daemon restart revokes all of them), and a request with an unknown token gets an error.
+- **MCP shim.** `agentd mcp` is a stdio MCP server with no state of its own. It reads `AGENTD_TOKEN` and
+  `AGENTD_SOCKET` from its environment and forwards each tool call to the socket. If the daemon is unreachable, the
+  tool returns an error result. Claude gets it through `--mcp-config` (a file under `~/.local/state/agentd`, mode 0600,
+  deleted after the turn) with `mcp__agentd__*` allowed. Codex gets it through `-c mcp_servers.agentd.*`.
+
+Tools:
+
+| Tool | What it does |
+|---|---|
+| `fetch_base` | Fetches the task's base branch from `origin` and returns `origin/<base>` and its commit |
+
+All fetches go through one helper: the daemon's own (new worktree, before each agent turn, before pushing) and
+`fetch_base`. It holds one lock per clone (`git rev-parse --git-common-dir`). A caller that arrives while a fetch runs
+waits and shares its result, and a fetch that succeeded in the last `fetch_coalesce_seconds` (20) counts as fresh, so
+many agents asking at once cost one network fetch. The daemon fetches before every turn, so agents rebase onto
+`origin/<base>` and only call `fetch_base` when they need a newer one. Claude can't run `git fetch`; Codex is only told
+not to (as with `git push`).
 
 ### Codex fallback
 
@@ -165,6 +194,7 @@ agentd stores no credentials of its own, apart from the optional Telegram bot to
 |---|---|
 | `~/.config/agentd/config.toml` | Board, repos and limits (see `config.example.toml`) |
 | `~/.local/state/agentd/agentd.db` | Task state, session IDs and usage-limit reset times (SQLite) |
+| `$XDG_RUNTIME_DIR/agentd.sock` | The [coordination](#coordination) socket (fallback `~/.local/state/agentd/agentd.sock`) |
 | `worktree_root` (default `~/agents/worktrees`) | One git worktree per issue |
 
 ## Safety
@@ -173,7 +203,13 @@ Agents run unattended with `permission_mode` (default `auto`) and your local cre
 
 - Put only issues you wrote on the board. An issue body on a public repo written by someone else is an untrusted prompt.
 - Only comments by `owner` are passed to the agent as feedback. Comments by anyone else are ignored.
-- `git push`, `systemctl` and `sudo` are always denied for Claude (Codex: see [Codex fallback](#codex-fallback)). Tighten things further per repo with `disallowed_tools`, or use `permission_mode = "acceptEdits"`.
+- `git push`, `git fetch`, `systemctl` and `sudo` are always denied for Claude (Codex: see [Codex fallback](#codex-fallback)). Tighten things further per repo with `disallowed_tools`, or use `permission_mode = "acceptEdits"`.
 - The `setup` command from the config runs through `bash` in every new worktree.
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests
+```
 
 Built with Claude Code. Released under the [MIT License](LICENSE).

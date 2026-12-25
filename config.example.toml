@@ -16,6 +16,7 @@ worktree_root = "~/agents/worktrees"
 notify_cmd = ["notify-send", "agentd"]   # [] disables desktop notifications
 # review_auto_resume = true      # a new owner comment with the codeword resumes an In review card
 # review_codeword = "AGENT GO"   # case-sensitive, whole words
+# fetch_coalesce_seconds = 20   # a fetch of origin/<base> this recent counts as fresh (see Coordination in README)
 
 # search_roots = ["~"]           # where to look for local clones of the board's repos
 # clone_root = "~/agents/repos"  # repos with no local clone are cloned here
