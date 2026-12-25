@@ -140,7 +140,7 @@ agentd stores no credentials of its own, apart from the optional Telegram bot to
    The unit runs `~/.local/bin/agentd`. User services get a minimal `PATH`, so if `gh` or `claude` aren't in `/usr/bin` or `/usr/local/bin`, add a line such as `Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin` under `[Service]`. To keep the service running after you log out, run `loginctl enable-linger`.
 
 7. **Optional: get notifications on your phone (Telegram).** Every desktop notification (ready for review, needs
-   input, failed, done, waiting for usage) can also go to a Telegram chat, with a link to the issue.
+   input, failed, done, waiting for usage) can also go to a Telegram chat: the status in bold with an emoji, then the issue and PR as short links.
 
    1. In Telegram, message [@BotFather](https://t.me/BotFather), send `/newbot` and follow the prompts. Save the token
       it gives you: `install -m 600 /dev/null ~/.config/agentd/telegram-token`, then paste the token into that file.

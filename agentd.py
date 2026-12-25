@@ -16,6 +16,7 @@ releases its open sub-issues one at a time, in the Epic's order: the next goes t
 before it is closed. With all of them closed the Epic goes to Done.
 """
 import argparse
+import html
 import json
 import logging
 import os
@@ -43,6 +44,10 @@ PARKED = {"review": "In review", "waiting": "Needs input"}  # task phase -> card
 BASE_DISALLOWED = ["Bash(git push:*)", "Bash(systemctl:*)", "Bash(sudo:*)"]
 AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
 # Error text an agent prints when its plan's usage runs out (as opposed to a real failure).
+# Notification event -> (emoji, label) for the Telegram message's first line.
+EVENTS = {"ready for review": ("🟣", "In review"), "needs input": ("🟠", "Needs input"), "failed": ("🔴", "Failed"),
+          "done": ("✅", "Done"), "waiting for usage": ("⏳", "Waiting for usage"),
+          "interrupted by a restart": ("🔁", "Interrupted by a restart")}
 LIMIT_RE = re.compile(r"hit your [\w ]*limit|usage limit|limit reached|rate.?limit|quota", re.I)
 
 SYSTEM_PROMPT = """\
@@ -275,30 +280,43 @@ class Daemon:
                          "Move the card to **Ready** to resume.")
             self.board.set_status(t["item_id"], "Needs input")
             self.put(t["key"], phase="waiting")
-            self.notify(f"{t['key']} interrupted by a restart")
+            self.notify(t["key"], "interrupted by a restart")
 
     # --- github --------------------------------------------------------------
 
     def comment(self, repo, number, body):
         sh(["gh", "issue", "comment", str(number), "-R", repo, "--body", f"{MARK}\n\n{body}"])
 
-    def notify(self, msg, url=None):
+    def notify(self, key, event, pr=None):
+        """Tell the owner that task `key` reached `event` (a key of EVENTS); `pr` is its PR number, if any."""
         cmd = self.cfg.get("notify_cmd", ["notify-send", "agentd"])
         if cmd:
-            subprocess.run([*cmd, msg], capture_output=True)
+            subprocess.run([*cmd, f"{key} {event}"], capture_output=True)
         tg = self.cfg.get("telegram")
         if tg:
-            threading.Thread(target=self.telegram, args=(tg, msg, url), daemon=True).start()
+            t = self.get(key)
+            text = self.telegram_text(key, event, t["title"] if t else None, pr)
+            threading.Thread(target=self.telegram, args=(tg, text), daemon=True).start()
 
     @staticmethod
-    def telegram(tg, msg, url=None):
-        """Send `msg` to a Telegram chat through the Bot API, with `url` or else a link to the issue its key names."""
+    def telegram_text(key, event, title=None, pr=None):
+        """The status on its own line, then the issue as a short link with its title, then the PR."""
+        emoji, label = EVENTS.get(event, ("🔔", event))
+        repo, n = key.split("#")
+        base = f"https://github.com/{repo}"
+        issue = f'<a href="{base}/issues/{n}">{html.escape(repo.split("/")[1])}#{n}</a>'
+        lines = [f"{emoji} <b>{html.escape(label)}</b>", f"{issue} {html.escape(title)}" if title else issue]
+        if pr:
+            lines.append(f'<a href="{base}/pull/{pr}">PR #{pr}</a>')
+        return "\n".join(lines)
+
+    @staticmethod
+    def telegram(tg, text):
+        """Send the HTML `text` to a Telegram chat through the Bot API."""
         try:
             token = Path(tg.get("token_file", "~/.config/agentd/telegram-token")).expanduser().read_text().strip()
-            m = re.match(r"(\S+/\S+)#(\d+)", msg)
-            url = url or (m and f"https://github.com/{m[1]}/issues/{m[2]}")
-            text = f"{msg}\n{url}" if url else msg
-            data = urllib.parse.urlencode({"chat_id": tg["chat_id"], "text": text}).encode()
+            data = urllib.parse.urlencode({"chat_id": tg["chat_id"], "text": text, "parse_mode": "HTML",
+                                           "link_preview_options": json.dumps({"is_disabled": True})}).encode()
             urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=15).close()
         except Exception as e:  # never let a notification stop the daemon
             log.warning("telegram notification failed: %s", e)
@@ -421,7 +439,7 @@ class Daemon:
             self.comment(repo, c["number"], "All sub-issues are closed. Moving the Epic to **Done**.")
             self.board.set_status(it["id"], "Done")
             self.put(key, phase="done")
-            self.notify(f"{key} done")
+            self.notify(key, "done")
             return
         card = cards.get(self.key(sub))
         if card and card.get("status") not in (None, "Backlog"):
@@ -548,7 +566,7 @@ class Daemon:
                                      f"card is back in **Ready** and continues on its own after {self.when(soonest)}.")
                         self.board.set_status(item_id, "Ready")
                         self.put(key, phase="waiting", since=prev_since or started)  # keep the feedback unread
-                        self.notify(f"{key} waiting for usage")
+                        self.notify(key, "waiting for usage")
                         return
                     self.comment(repo, n, f"{name} is out of usage until {self.when(e.until)}. "
                                  f"{AGENT_NAMES[nxt]} continues in the same worktree.")
@@ -571,7 +589,7 @@ class Daemon:
             except Exception:
                 log.exception("could not report failure for %s", key)
             self.put(key, phase="waiting")
-            self.notify(f"{key} failed")
+            self.notify(key, "failed")
         finally:
             self.running.pop(key, None)
 
@@ -716,7 +734,7 @@ class Daemon:
                 self.comment(repo, n, f"Opened {url} for review.")
             self.board.set_status(t["item_id"], "In review")
             self.put(key, phase="review")
-            self.notify(f"{key} ready for review", f"https://github.com/{repo}/pull/{self.get(key)['pr']}")
+            self.notify(key, "ready for review", self.get(key)["pr"])
         elif result.startswith("NEEDS_INPUT:"):
             self.park(t, result.removeprefix("NEEDS_INPUT:").strip() + "\n\n_Reply here and I'll continue._")
         else:
@@ -726,7 +744,7 @@ class Daemon:
         self.comment(t["repo"], t["number"], body)
         self.board.set_status(t["item_id"], "Needs input")
         self.put(t["key"], phase="waiting")
-        self.notify(f"{t['key']} needs input")
+        self.notify(t["key"], "needs input")
 
     def cleanup(self, t):
         if not t["worktree"]:  # an Epic that never had an agent
@@ -738,7 +756,7 @@ class Daemon:
             log.warning("keeping %s: %s", t["worktree"], r.stderr.strip())
         self.put(t["key"], phase="done")
         log.info("cleaned up %s", t["key"])
-        self.notify(f"{t['key']} done")
+        self.notify(t["key"], "done")
 
     def run(self):
         self.recover()
