@@ -31,6 +31,26 @@ gh project field-create <N> --owner <you> --name Model --data-type SINGLE_SELECT
 To see it on the cards, enable the field in the board view's settings. The built-in "Linked pull requests" field shows
 each card's PR there too.
 
+### Progress on cards
+
+Add an optional text field named `Progress` to the board and the daemon writes a running card's numbers into it when
+the job starts and every `progress_seconds` (default 60) while they change:
+
+```
+Claude · 12m · ETA ~14:20 · 1.2M in / 45k out · 23 steps
+```
+
+Tokens in count cache reads and writes; steps are the agent's model calls (Claude) or completed items (Codex). Codex
+reports its tokens only when its turn ends. The ETA is the median length of the last 20 jobs of the same kind (new task
+or resumed one) on the repo, or on every repo while the repo has fewer than 3; it is left out until 3 jobs have
+finished. When the job ends the field keeps its totals, e.g. `Claude · took 23m · 1.9M in / 61k out · 41 steps · $1.84
+· ended Dec 26 14:31` (the cost is what the API would charge). The field is read at startup, so restart the daemon
+after adding it.
+
+```sh
+gh project field-create <N> --owner <you> --name Progress --data-type TEXT
+```
+
 ### Review rounds
 
 Comment on the PR or its issue as much as you like. When the round is complete, write `AGENT GO` (all caps, as whole
@@ -312,6 +332,8 @@ Claude can't run `git fetch` (denied in `BASE_DISALLOWED`), so `fetch_base` is i
 | `notify_cmd` | `["notify-send", "agentd"]` | | Command run with `<task> <event>` appended; `[]` disables it |
 | `review_auto_resume` | `true` | | Resume In review cards on the codeword |
 | `review_codeword` | `AGENT GO` | | Case-sensitive, whole words |
+| `progress_field` | `Progress` | | Board text field for [progress on cards](#progress-on-cards) (read at startup) |
+| `progress_seconds` | 60 | | How often a running card's progress is rewritten |
 | `search_roots` | `["~"]` | | Where to look for local clones (5 levels deep) |
 | `clone_root` | `~/agents/repos` | | Where repos with no local clone are cloned |
 | `fetch_coalesce_seconds` | 20 | | See [Coordination](#config-keys) |
