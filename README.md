@@ -14,8 +14,8 @@ One user-level GitHub Project holds cards from any repo. Its `Status` field must
 | Ready | Go: start a new task, or resume with your new comments |
 | In progress | An agent is running (set by the daemon) |
 | Needs input | The agent asked questions on the issue. Reply there and it resumes on its own |
-| In review | PR open; the issue gets a comment linking it. Comment on the PR, then write `AGENT GO` (or move the card to Ready) to iterate |
-| Done | Merge the PR; the daemon removes the worktree. Closing the issue or merging the PR moves the card here too |
+| In review | PR open; the issue gets a comment with the link and the agent's summary (screenshots included), so the board's side panel shows it. Comment on the issue or PR, then write `AGENT GO` (or move the card to Ready) to iterate |
+| Done | Move the card here to merge: the daemon merges the open PR (`merge_method`, default `merge`; one rebase and retry if GitHub refuses), deletes the branch and removes the worktree. If the merge still fails, the card goes back to In review with the error on the issue. Closing the issue or merging the PR yourself moves the card here too |
 
 ### Model per card
 
@@ -54,7 +54,7 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
 
 - Polls the board with `gh` every `poll_seconds`, up to `max_parallel` agents at once.
 - New task: creates the worktree `~/agents/worktrees/<repo>-<n>` on the branch `agent/<n>-<slug>` from `origin/<default branch>`, then runs `claude -p` headless with the issue as the prompt.
-- The agent commits locally and ends with `DONE:` or `NEEDS_INPUT:`. On `DONE:` the daemon rebases the branch onto the latest base (one more agent turn if it conflicts), pushes, and opens (or updates) the PR with `Closes #n`. It then comments `Opened <url> for review.` on the issue and moves the card to **In review**. A reply on an existing PR goes on the PR as a comment instead, with a link on the issue if you wrote on the issue.
+- The agent commits locally and ends with `DONE:` or `NEEDS_INPUT:`. On `DONE:` the daemon rebases the branch onto the latest base (one more agent turn if it conflicts), pushes, and opens (or updates) the PR with `Closes #n`. It then comments `Opened <url> for review.` plus the agent's summary on the issue and moves the card to **In review**. A reply on an existing PR goes on the PR as a comment, and on the issue with a link to it.
 - A task with no commits, no verdict, or a rebase it can't finish goes to **Needs input** with a comment saying why. A failed run (crash, timeout, error) does too, with the error in the comment; move the card to **Ready** to retry.
 - The agent's session ID is stored in `~/.local/state/agentd/agentd.db`, so feedback rounds resume the same conversation.
 - Only comments by `owner` count as feedback. Daemon comments carry the `🤖 **agentd**` marker and are skipped.
@@ -71,7 +71,7 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
 - **Issue closed.** The card moves to **Done** and the worktree is removed (on the next poll after the agent's turn, if one is running).
 - **PR merged.** The card moves to **Done** and the worktree is removed.
 - **PR closed without merging.** The card moves to **Needs input** with a comment. Reply with what to change (or move it to **Ready**) and the next `DONE:` opens a new PR.
-- **Card moved to Done by hand.** Same cleanup. The worktree is kept, with a warning in the log, if it has uncommitted changes.
+- **Card moved to Done by hand.** The open PR is merged first (see the Board table), then the same cleanup. The worktree is kept, with a warning in the log, if it has uncommitted changes.
 
 Closing an issue or merging a PR is noticed on the next poll.
 
