@@ -9,7 +9,7 @@ Card flow (Status field):
   In progress  -> agent running in a worktree on branch agent/<n>-<slug>
   Needs input  -> agent asked questions on the issue; your reply resumes it
   In review    -> PR open (linked on the issue); comment on it, and end your round with AGENT GO (or move the card to Ready)
-  Done         -> worktree removed
+  Done         -> open PR merged (move the card here to merge), worktree removed
 
 An issue with sub-issues is an Epic and gets no agent of its own. Ready moves it to In progress and
 releases its open sub-issues one at a time, in the Epic's order: the next goes to Ready once the one
@@ -903,6 +903,8 @@ class Daemon:
                 if fb and self.pick(repo, self.session_agent(t)):
                     self.launch(key, repo, c, it["id"], fb)
             elif status == "Done" and t and t["phase"] != "done":
+                if t["pr"] and not self.merge(t, it["id"]):
+                    continue
                 self.cleanup(t)
             elif status == "In progress" and t and t["phase"] in PARKED:
                 # Nothing is running, so something else moved the card (e.g. GitHub's
@@ -924,6 +926,31 @@ class Daemon:
             self.park(t, f"PR #{t['pr']} was closed without merging. Reply here with what to change, or move the card "
                          "to **Ready**, and I'll open a new PR.")
         return state != "OPEN"
+
+    def merge(self, t, item_id):
+        """The owner moved the card to Done: merge its open PR (rebasing once if GitHub refuses). True when the PR
+        is no longer open; False puts the card back In review with the reason on the issue."""
+        repo, pr = t["repo"], t["pr"]
+        if gh_json("pr", "view", str(pr), "-R", repo, "--json", "state")["state"] != "OPEN":
+            return True
+        method = self.repo_conf(repo).get("merge_method", self.cfg.get("merge_method", "merge"))
+        for retry in (False, True):
+            r = subprocess.run(["gh", "pr", "merge", str(pr), "-R", repo, f"--{method}", "--delete-branch"],
+                               capture_output=True, text=True)
+            if not r.returncode:
+                log.info("%s: merged PR #%s from the board", t["key"], pr)
+                return True
+            err = (r.stderr or r.stdout).strip()[-1000:]
+            if retry or not (t["worktree"] and Path(t["worktree"]).exists() and self.rebase(t)):
+                break
+            sh(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+                "push", "--force-with-lease", "origin", t["branch"]], cwd=t["worktree"])
+        log.warning("%s: could not merge PR #%s: %s", t["key"], pr, err)
+        self.comment(repo, t["number"], f"I couldn't merge PR #{pr}:\n\n```\n{err}\n```\n\nThe card is back in "
+                     "**In review**. Fix it on the PR, or move the card to **Ready** with a comment and I'll sort it out.")
+        self.board.set_status(item_id, "In review")
+        self.notify(t["key"], "failed", pr)
+        return False
 
     def key(self, c):
         repo = c.get("repository", "")
@@ -1090,7 +1117,7 @@ class Daemon:
                 if result.startswith("DONE:") and not self.rebase(self.get(key)):
                     return self.park(self.get(key), f"My branch conflicts with `{self.get(key)['base']}` and I could "
                                      "not rebase it cleanly. Move the card to **Ready** and I'll try again.")
-            self.handle(self.get(key), result, issue_feedback="[issue comment]" in (feedback or ""))
+            self.handle(self.get(key), result)
         except Exception as e:
             log.exception("%s failed", key)
             try:
@@ -1258,9 +1285,9 @@ class Daemon:
         log.info("%s: rebased onto origin/%s", t["key"], base)
         return True
 
-    def handle(self, t, result, issue_feedback=False):
-        """Act on the agent's verdict. A DONE reply to an existing PR goes on the PR; when the owner wrote
-        on the issue this round, the issue gets a link to it, so the answer shows up where they asked."""
+    def handle(self, t, result):
+        """Act on the agent's verdict. Every DONE also lands on the issue (with a link to the PR), so the board's
+        side panel shows each round; a reply to an existing PR goes on the PR as well."""
         key, repo, n = t["key"], t["repo"], t["number"]
         if result.startswith("DONE:"):
             summary = result.removeprefix("DONE:").strip()
@@ -1273,13 +1300,13 @@ class Daemon:
             summary = self.publish_shots(t, summary)
             if t["pr"]:
                 url = sh(["gh", "pr", "comment", str(t["pr"]), "-R", repo, "--body", f"{MARK}\n\n{summary}"]).strip()
-                if issue_feedback:
-                    self.comment(repo, n, f"Replied on PR #{t['pr']}: {url or 'see the PR'}")
+                # On the issue too, so the board's side panel shows the round (screenshots included).
+                self.comment(repo, n, f"Updated PR #{t['pr']}: {url or 'see the PR'}\n\n{summary}")
             else:
                 url = sh(["gh", "pr", "create", "-R", repo, "--head", t["branch"], "--base", t["base"],
                           "--title", t["title"], "--body", f"Closes #{n}\n\n{summary}\n\n---\n{MARK}"]).strip()
                 self.put(key, pr=int(url.rstrip("/").rsplit("/", 1)[1]))
-                self.comment(repo, n, f"Opened {url} for review.")
+                self.comment(repo, n, f"Opened {url} for review. Move the card to **Done** to merge it.\n\n{summary}")
             self.board.set_status(t["item_id"], "In review")
             self.put(key, phase="review")
             self.notify(key, "ready for review", self.get(key)["pr"])
