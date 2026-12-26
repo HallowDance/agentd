@@ -25,6 +25,10 @@ notify_cmd = ["notify-send", "agentd"]   # [] disables desktop notifications
 # search_roots = ["~"]           # where to look for local clones of the board's repos
 # clone_root = "~/agents/repos"  # repos with no local clone are cloned here
 
+# [field_help]   # guidance on each board field for agents filing issues with create_issue (see README)
+# Size = "XS: a one-line fix. S: under an hour. M: an afternoon. L: a day or more. XL: split it into an Epic."
+# Model = "Opus for design work or tricky bugs, Sonnet for the rest."
+
 # [telegram]   # also send each notification to a Telegram chat (see README)
 # chat_id = 123456789
 # token_file = "~/.config/agentd/telegram-token"   # bot token from @BotFather; keep it chmod 600

@@ -44,12 +44,46 @@ Tokens in count cache reads and writes; steps are the agent's model calls (Claud
 reports its tokens only when its turn ends. The ETA is the median length of the last 20 jobs of the same kind (new task
 or resumed one) on the repo, or on every repo while the repo has fewer than 3; it is left out until 3 jobs have
 finished. When the job ends the field keeps its totals, e.g. `Claude · took 23m · 1.9M in / 61k out · 41 steps · $1.84
-· ended Dec 26 14:31` (the cost is what the API would charge). The field is read at startup, so restart the daemon
-after adding it.
+· ended Dec 26 14:31` (the cost is what the API would charge). The board's fields are re-read on every poll, so a new
+field is picked up without a restart.
 
 ```sh
 gh project field-create <N> --owner <you> --name Progress --data-type TEXT
 ```
+
+### Creating issues
+
+Let Claude file issues through agentd's `create_issue` MCP tool rather than `gh issue create`. The tool's arguments
+come from the board's fields on every poll: every single-select field (`Model`, `Priority`, `Size`, ...) is a required
+choice from its current options, and the number, date and text fields (`Estimate`, `Start date`, `Target date`) are
+optional, so the agent has to pick a value for each. It creates the issue, adds it to the board in **Backlog**, sets
+the fields, and with `parent` (`#12` or `owner/name#12`) adds it to that Epic as a sub-issue. You review the card and
+move it to Ready. A field it could not set comes back as a warning; arguments that don't fit the board are refused
+before anything is created.
+
+agentd's own agents have the tool already (defaulting to their task's repo); they are told to file work outside their
+issue's scope with it. For your interactive Claude sessions, e.g. an idea session that ends in a list of issues, add
+the server once:
+
+```sh
+claude mcp add --scope user agentd -- python3 /path/to/agentd.py mcp
+```
+
+Without `AGENTD_TOKEN` the server offers `create_issue` and `update_card`, and it needs the daemon running (it talks
+to the daemon's socket, which only your user can open). `update_card` takes an issue (`owner/name#12` or its URL) and
+any of the same fields, all optional, plus `parent`: use it to fill in cards that are missing values. It never changes
+Status, and an issue that is not on the board yet is added in Backlog. agentd's agents don't get it, so they can't
+change cards (their own Model, say). Up to 20 new issues per hour per caller. To steer the values, describe
+each field in the config:
+
+```toml
+[field_help]
+Size = "XS: a one-line fix. S: under an hour. M: an afternoon. L: a day or more. XL: split it into an Epic."
+Model = "Opus for design work or tricky bugs, Sonnet for the rest."
+Priority = "P0: blocks other work. P1: next up. P2: some day."
+```
+
+Option descriptions set on the board itself are included too.
 
 ### Review rounds
 
@@ -208,6 +242,8 @@ If other tasks are active on the repo, the prompt of a turn ends with a line nam
 
 Every tool returns its result as JSON text. The examples below are real output; `o/r#2` is another task on the repo. Paths are relative to the repo root.
 
+`create_issue` is documented in [Creating issues](#creating-issues).
+
 #### `fetch_base`
 
 No arguments. Fetches the task's base branch from `origin` and returns the ref and its commit.
@@ -332,8 +368,9 @@ Claude can't run `git fetch` (denied in `BASE_DISALLOWED`), so `fetch_base` is i
 | `notify_cmd` | `["notify-send", "agentd"]` | | Command run with `<task> <event>` appended; `[]` disables it |
 | `review_auto_resume` | `true` | | Resume In review cards on the codeword |
 | `review_codeword` | `AGENT GO` | | Case-sensitive, whole words |
-| `progress_field` | `Progress` | | Board text field for [progress on cards](#progress-on-cards) (read at startup) |
+| `progress_field` | `Progress` | | Board text field for [progress on cards](#progress-on-cards) |
 | `progress_seconds` | 60 | | How often a running card's progress is rewritten |
+| `[field_help]` | none | | Board field name -> guidance for `create_issue` (see [Creating issues](#creating-issues)) |
 | `search_roots` | `["~"]` | | Where to look for local clones (5 levels deep) |
 | `clone_root` | `~/agents/repos` | | Where repos with no local clone are cloned |
 | `fetch_coalesce_seconds` | 20 | | See [Coordination](#config-keys) |
