@@ -27,6 +27,7 @@ import secrets
 import socket
 import socketserver
 import sqlite3
+import statistics
 import subprocess
 import sys
 import threading
@@ -204,7 +205,8 @@ LIVE = "phase not in ('done', 'epic') and worktree is not null"  # tasks that ha
 
 
 def open_db(path):
-    """The state database: tasks, usage limits, and the coordination tables (claims, notes, task_files)."""
+    """The state database: tasks, usage limits, job durations (runs), and the coordination tables (claims, notes,
+    task_files)."""
     db = sqlite3.connect(path, check_same_thread=False)
     db.row_factory = sqlite3.Row
     db.execute("""create table if not exists tasks(
@@ -227,7 +229,8 @@ def open_db(path):
                                          text text, paths text);
         create index if not exists notes_repo on notes(repo, id);
         create index if not exists notes_key on notes(key, ts);
-        create table if not exists task_files(key text, path text, primary key(key, path));""")
+        create table if not exists task_files(key text, path text, primary key(key, path));
+        create table if not exists runs(repo text, kind text, seconds real, ended text);""")
     db.commit()
     return db
 
@@ -603,8 +606,132 @@ class _Conn(socketserver.StreamRequestHandler):
                 self.wfile.flush()
 
 
+def human(n):
+    """A token count for a card: 950, 45k, 1.2M."""
+    if n < 1000:
+        return str(n)
+    if n < 1_000_000:
+        return f"{n / 1000:.0f}k"
+    return f"{n / 1_000_000:.1f}M"
+
+
+def stream(args, cwd, timeout, on_event, input=None):
+    """subprocess.run(args, capture_output=True, text=True, timeout=timeout) that also hands every stdout line that
+    parses as a JSON object to `on_event` as it arrives."""
+    p = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    err, killed = [], threading.Event()
+
+    def feed():
+        try:
+            p.stdin.write(input)
+            p.stdin.close()
+        except OSError:  # the agent exited before reading it all; its exit code says why
+            pass
+
+    def kill():
+        killed.set()
+        p.kill()
+
+    reader = threading.Thread(target=lambda: err.append(p.stderr.read()), daemon=True)
+    reader.start()
+    if input is not None:
+        threading.Thread(target=feed, daemon=True).start()
+    timer = threading.Timer(timeout, kill)
+    timer.start()
+    out = []
+    try:
+        with p:  # closes the pipes
+            for line in p.stdout:
+                out.append(line)
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    try:
+                        on_event(ev)
+                    except Exception as e:  # the numbers on the card are never worth a failed run
+                        log.warning("progress event failed: %s", e)
+            code = p.wait()
+            reader.join()
+    finally:
+        timer.cancel()
+        if p.poll() is None:
+            p.kill()
+    if killed.is_set():
+        raise subprocess.TimeoutExpired(args, timeout)
+    return subprocess.CompletedProcess(args, code, "".join(out), "".join(err))
+
+
+class Progress:
+    """One job's numbers so far (runtime, tokens, steps, cost), for the card's progress field.
+
+    A job is every turn between picking the card up and parking it: a rebase turn and a fallback agent's turns count
+    too. `eta` is when a job like it usually ends, from the history of finished ones."""
+
+    def __init__(self, agent, eta=None):
+        self.agent, self.eta = agent, eta
+        self.started = utcnow()
+        self.lock = threading.Lock()
+        self.tokens_in = self.tokens_out = self.steps = 0  # turns that finished
+        self.cost = None
+        self.live = {}  # message id -> usage, for the Claude turn running now
+
+    def event(self, ev):
+        """A `claude --output-format stream-json` or `codex exec --json` event."""
+        kind = ev.get("type")
+        with self.lock:
+            if kind == "assistant":  # one event per content block, each with the message's usage so far
+                msg = ev.get("message") or {}
+                self.live[msg.get("id")] = msg.get("usage") or {}
+            elif kind == "result":  # the turn's totals replace what its messages said
+                self.live = {}
+                self.add(ev.get("usage") or {})
+                self.steps += ev.get("num_turns") or 0
+                if ev.get("total_cost_usd") is not None:
+                    self.cost = (self.cost or 0) + ev["total_cost_usd"]
+            elif kind == "item.completed":
+                self.steps += 1
+            elif kind == "turn.completed":
+                u = ev.get("usage") or {}  # Codex: input_tokens already counts the cached ones
+                self.tokens_in += u.get("input_tokens") or 0
+                self.tokens_out += u.get("output_tokens") or 0
+
+    def add(self, u):
+        self.tokens_in += sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
+                                                      "cache_read_input_tokens"))
+        self.tokens_out += u.get("output_tokens") or 0
+
+    def text(self, final=False):
+        """E.g. "Claude · 12m · ETA ~14:20 · 1.2M in / 45k out · 23 steps"; with `final`, how the job ended up."""
+        with self.lock:
+            live = self.live.values()
+            t_in = self.tokens_in + sum(sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
+                                                                    "cache_read_input_tokens")) for u in live)
+            t_out = self.tokens_out + sum(u.get("output_tokens") or 0 for u in live)
+            steps = self.steps + len(self.live)
+            cost = self.cost
+        now = utcnow()
+        mins = int((now - self.started).total_seconds() // 60)
+        took = f"{mins // 60}h{mins % 60:02d}m" if mins >= 60 else f"{mins}m"
+        parts = [AGENT_NAMES.get(self.agent, self.agent), f"took {took}" if final else took]
+        if not final and self.eta:
+            at = self.eta.astimezone().strftime("%H:%M")
+            parts.append(f"ETA ~{at}" if self.eta > now else f"past ETA ~{at}")
+        if t_in or t_out:
+            parts.append(f"{human(t_in)} in / {human(t_out)} out")
+        if steps:
+            parts.append(f"{steps} step{'s' * (steps != 1)}")
+        if final and cost:
+            parts.append(f"${cost:.2f}")
+        if final:
+            parts.append(f"ended {now.astimezone().strftime('%b %d %H:%M')}")
+        return " · ".join(parts)
+
+
 class Board:
-    def __init__(self, owner, number):
+    def __init__(self, owner, number, progress="Progress"):
         self.owner, self.number = owner, str(number)
         self.project_id = gh_json("project", "view", self.number, "--owner", owner, "--format", "json")["id"]
         fields = gh_json("project", "field-list", self.number, "--owner", owner, "--format", "json")["fields"]
@@ -614,6 +741,8 @@ class Board:
         missing = [s for s in STATUSES if s not in self.options]
         if missing:
             raise SystemExit(f"Status field is missing options: {missing}")
+        # optional text field for a running card's runtime, ETA and tokens
+        self.progress_id = next((f["id"] for f in fields if f["name"] == progress and not f.get("options")), None)
 
     # `gh project item-list` serves a stale Status for a while after an edit, which
     # would relaunch finished cards, so read the field through GraphQL instead.
@@ -659,6 +788,11 @@ class Board:
         sh(["gh", "project", "item-edit", "--id", item_id, "--project-id", self.project_id,
             "--field-id", self.field_id, "--single-select-option-id", self.options[status]])
 
+    def set_progress(self, item_id, text):
+        if self.progress_id:
+            sh(["gh", "project", "item-edit", "--id", item_id, "--project-id", self.project_id,
+                "--field-id", self.progress_id, "--text", text])
+
 
 class Daemon:
     def __init__(self, cfg):
@@ -666,7 +800,10 @@ class Daemon:
         self.owner = cfg["owner"]
         self.repos = cfg.get("repos", {})
         self.clones = None  # "owner/name" (lowercase) -> local clone path, from scan_clones()
-        self.board = Board(self.owner, cfg["project"])
+        self.board = Board(self.owner, cfg["project"], cfg.get("progress_field", "Progress"))
+        if not self.board.progress_id:
+            log.info("no %r text field on the board; running cards get no runtime/ETA/tokens",
+                     cfg.get("progress_field", "Progress"))
         self.root = Path(cfg.get("worktree_root", "~/agents/worktrees")).expanduser()
         self.root.mkdir(parents=True, exist_ok=True)
         STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -674,6 +811,7 @@ class Daemon:
         self.lock = threading.Lock()
         self.running = {}
         self.fb_seen = {}  # task key -> GitHub time of the newest feedback handed to its next run
+        self.progress = {}  # task key -> Progress of its running job
         self.coord = Coord(lambda: self.cfg, self.db, self.lock)
         self.coord.serve(socket_path())
 
@@ -1053,6 +1191,8 @@ class Daemon:
     def job(self, key, repo, issue, item_id, feedback):
         started = utcnow().isoformat()
         n = issue["number"]
+        prog = reporter = None
+        stop = threading.Event()
         try:
             self.board.set_status(item_id, "In progress")
             t = self.get(key)
@@ -1062,7 +1202,9 @@ class Daemon:
                 self.board.set_status(item_id, "Ready")
                 return
             resumable = t and t["session"] and t["worktree"] and Path(t["worktree"]).exists()
+            kind = "new"
             if resumable and agent == self.session_agent(t):
+                kind = "resume"
                 self.put(key, item_id=item_id, phase="running")
                 session = t["session"]
                 if t["phase"] == "interrupted":
@@ -1082,6 +1224,10 @@ class Daemon:
             seen = self.fb_seen.pop(key, None)
             self.put(key, since=max(parse_ts(started), seen).isoformat() if seen else started, model=(issue.get("model") or "").lower() or None)
             saved = self.get(key)["session"], self.get(key)["agent"]
+            prog = self.progress[key] = Progress(agent, self.eta(repo, kind))
+            if self.board.progress_id:
+                reporter = threading.Thread(target=self.report, args=(item_id, prog, stop), daemon=True)
+                reporter.start()
             while True:
                 try:
                     result, session = self.run_agent(agent, self.get(key), prompt, session)
@@ -1108,6 +1254,7 @@ class Daemon:
                     self.comment(repo, n, f"{name} is out of usage until {self.when(e.until)}. "
                                  f"{AGENT_NAMES[nxt]} continues in the same worktree.")
                     agent, session, prompt = nxt, None, self.fresh_prompt(issue, self.get(key), feedback)
+                    prog.agent = nxt
                     self.put(key, session=None, agent=nxt)
             self.put(key, session=session, agent=agent)
             if result.startswith("DONE:") and not self.rebase(self.get(key)):
@@ -1117,6 +1264,7 @@ class Daemon:
                 if result.startswith("DONE:") and not self.rebase(self.get(key)):
                     return self.park(self.get(key), f"My branch conflicts with `{self.get(key)['base']}` and I could "
                                      "not rebase it cleanly. Move the card to **Ready** and I'll try again.")
+            self.record(repo, kind, prog)
             self.handle(self.get(key), result)
         except Exception as e:
             log.exception("%s failed", key)
@@ -1128,7 +1276,47 @@ class Daemon:
             self.put(key, phase="waiting")
             self.notify(key, "failed")
         finally:
+            self.progress.pop(key, None)
+            stop.set()
+            if reporter:
+                reporter.join(timeout=30)
+                try:
+                    self.board.set_progress(item_id, prog.text(final=True))
+                except Exception as e:
+                    log.warning("%s: progress not written: %s", key, e)
             self.running.pop(key, None)
+
+    def report(self, item_id, prog, stop):
+        """Write the job's progress to its card now and every `progress_seconds` while it changes, until `stop`."""
+        last = None
+        while True:
+            text = prog.text()
+            if text != last:
+                try:
+                    self.board.set_progress(item_id, text)
+                    last = text
+                except Exception as e:  # the next round tries again
+                    log.warning("progress not written: %s", e)
+            if stop.wait(self.cfg.get("progress_seconds", 60)):
+                return
+
+    def eta(self, repo, kind):
+        """When a `kind` job ("new" task or "resume") starting now usually ends: the median of the last 20 on the
+        repo, or on all repos while the repo has fewer than 3; None with fewer than 3 to go by."""
+        with self.lock:
+            for where, args in (("repo = ? and kind = ?", (repo, kind)), ("kind = ?", (kind,))):
+                secs = [r[0] for r in self.db.execute(f"select seconds from runs where {where} order by rowid desc "
+                                                      "limit 20", args)]
+                if len(secs) >= 3:
+                    return utcnow() + timedelta(seconds=statistics.median(secs))
+        return None
+
+    def record(self, repo, kind, prog):
+        """Remember how long a job that reached a verdict took, for later ETAs."""
+        with self.lock:
+            self.db.execute("insert into runs(repo, kind, seconds, ended) values(?, ?, ?, ?)",
+                            (repo, kind, (utcnow() - prog.started).total_seconds(), utcnow().isoformat()))
+            self.db.commit()
 
     @staticmethod
     def when(at):
@@ -1158,8 +1346,10 @@ class Daemon:
         if others := self.coord.summary(t):
             prompt += "\n\n" + others
         token = self.coord.mint(t)
+        prog = self.progress.get(t["key"])
         try:
-            return (self.run_codex if agent == "codex" else self.run_claude)(t, prompt, session, token)
+            return (self.run_codex if agent == "codex" else self.run_claude)(
+                t, prompt, session, token, prog.event if prog else lambda ev: None)
         finally:
             self.coord.revoke(token)
             self.coord.drop_claims(t["key"])
@@ -1174,7 +1364,7 @@ class Daemon:
         return {"command": sys.executable, "args": [os.path.realpath(__file__), "mcp"],
                 "env": {"AGENTD_TOKEN": token, "AGENTD_SOCKET": str(path)}}
 
-    def run_claude(self, t, prompt, session, token):
+    def run_claude(self, t, prompt, session, token, on_event):
         rc = self.repo_conf(t["repo"])
         settings = {"disableAllHooks": True, "includeCoAuthoredBy": False}
         mcp = STATE_DIR / f"mcp-{re.sub(r'[^A-Za-z0-9]+', '-', t['key'])}.json"
@@ -1182,7 +1372,7 @@ class Daemon:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump({"mcpServers": {"agentd": self.mcp_server(token, self.coord.path)}}, f)
-        args = ["claude", "-p", prompt, "--output-format", "json",
+        args = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose",
                 "--permission-mode", rc.get("permission_mode", self.cfg.get("permission_mode", "auto")),
                 "--settings", json.dumps(settings), "--mcp-config", str(mcp),
                 "--append-system-prompt", SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"], shots=SHOTS_DIR),
@@ -1199,13 +1389,18 @@ class Daemon:
             args += ["--session-id", session]
         timeout = 60 * rc.get("timeout_minutes", self.cfg.get("timeout_minutes", 60))
         try:
-            r = subprocess.run(args, cwd=t["worktree"], capture_output=True, text=True,
-                               timeout=timeout, stdin=subprocess.DEVNULL)
+            r = stream(args, t["worktree"], timeout, on_event)
         finally:
             mcp.unlink(missing_ok=True)
-        try:
-            out = json.loads(r.stdout)
-        except json.JSONDecodeError:
+        out = None
+        for line in r.stdout.splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict) and ev.get("type") == "result":
+                out = ev
+        if out is None:
             msg = (r.stderr or r.stdout).strip()
             self.check_limit(msg)
             raise RuntimeError(f"claude exited {r.returncode}: {msg[-1500:]}")
@@ -1218,7 +1413,7 @@ class Daemon:
         if LIMIT_RE.search(msg):
             raise LimitHit(msg.strip()[-500:], reset_time(msg, self.cfg.get("limit_cooldown_minutes", 60)))
 
-    def run_codex(self, t, prompt, session, token):
+    def run_codex(self, t, prompt, session, token, on_event):
         """`codex exec` in a workspace-write sandbox: it can write only the worktree, the repo's .git and
         `codex_writable_roots`. It runs without the user's exec-policy rules, whose "allow" entries
         would let commands skip the sandbox."""
@@ -1245,7 +1440,7 @@ class Daemon:
             prompt = SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"], shots=SHOTS_DIR) + "\n\n" + prompt
         last.unlink(missing_ok=True)
         timeout = 60 * self.opt(rc, "timeout_minutes", 60)
-        r = subprocess.run(args, cwd=t["worktree"], input=prompt, capture_output=True, text=True, timeout=timeout)
+        r = stream(args, t["worktree"], timeout, on_event, input=prompt)
         thread, errors, completed = session, [], False
         for line in r.stdout.splitlines():
             try:
