@@ -673,6 +673,7 @@ class Daemon:
         self.db = open_db(STATE_DIR / "agentd.db")
         self.lock = threading.Lock()
         self.running = {}
+        self.fb_seen = {}  # task key -> GitHub time of the newest feedback handed to its next run
         self.coord = Coord(lambda: self.cfg, self.db, self.lock)
         self.coord.serve(socket_path())
 
@@ -842,6 +843,8 @@ class Daemon:
                 add(r["author"]["login"], r["submittedAt"], r["body"], f"PR review ({r['state']})")
             for c in gh_json("api", f"repos/{repo}/pulls/{t['pr']}/comments", "--paginate"):
                 add(c["user"]["login"], c["created_at"], c["body"], f"PR inline comment on {c['path']}:{c.get('line')}")
+        if found:  # GitHub's clock, not ours: a slow local clock must not make this feedback look new again
+            self.fb_seen[t["key"]] = max(parse_ts(ts) for ts, _ in found)
         if review:
             word = re.compile(rf"(?<!\w){re.escape(self.cfg.get('review_codeword', 'AGENT GO'))}(?!\w)")
             if not any(word.search(body) for _, body in found):
@@ -1049,7 +1052,8 @@ class Daemon:
             else:
                 t = self.prepare(key, repo, issue, item_id)
                 session, prompt = None, self.fresh_prompt(issue, t, feedback)
-            self.put(key, since=started, model=(issue.get("model") or "").lower() or None)
+            seen = self.fb_seen.pop(key, None)
+            self.put(key, since=max(parse_ts(started), seen).isoformat() if seen else started, model=(issue.get("model") or "").lower() or None)
             saved = self.get(key)["session"], self.get(key)["agent"]
             while True:
                 try:
