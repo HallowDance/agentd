@@ -16,6 +16,7 @@ releases its open sub-issues one at a time, in the Epic's order: the next goes t
 before it is closed. With all of them closed the Epic goes to Done.
 """
 import argparse
+import base64
 import fnmatch
 import html
 import json
@@ -54,6 +55,9 @@ AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
 EVENTS = {"ready for review": ("🟣", "In review"), "needs input": ("🟠", "Needs input"), "failed": ("🔴", "Failed"),
           "done": ("✅", "Done"), "waiting for usage": ("⏳", "Waiting for usage"),
           "interrupted by a restart": ("🔁", "Interrupted by a restart")}
+SHOTS_DIR = ".agentd-shots"   # agent screenshots, uploaded by the daemon and linked from the PR
+SHOTS_BRANCH = "agentd-shots"  # orphan branch in the task's repo that holds them; never merged
+SHOTS_RE = re.compile(r"\]\((" + re.escape(SHOTS_DIR) + r"/([\w.-]+\.(?:png|jpe?g|gif|webp)))\)")
 LIMIT_RE = re.compile(r"hit your [\w ]*limit|usage limit|limit reached|rate.?limit|quota", re.I)
 
 SYSTEM_PROMPT = """\
@@ -68,6 +72,9 @@ You are in a git worktree on branch {branch}. Nobody is watching the terminal.
   Never merge {base} into the branch, and don't re-create commits that are already on {base}.
 - Do not push, switch branches, touch other checkouts, or restart services. The daemon pushes and opens the PR.
 - Run the project's build/tests when they exist and say what you ran.
+- When the change is visible (UI, rendering, maps, art, cutscenes), take screenshots the way the repo's docs
+  describe, save them as PNG files in `{shots}/` at the worktree root (never commit them), and embed them in your
+  DONE description as `![caption]({shots}/name.png)`. The daemon uploads them. Skip this for invisible changes.
 
 Your FINAL message must start with exactly one of:
 DONE: <PR description in markdown: what changed, how you verified it, what the reviewer should check>
@@ -127,8 +134,8 @@ def reset_time(msg, cooldown_minutes):
     return now + timedelta(minutes=cooldown_minutes)
 
 
-def sh(args, cwd=None, check=True):
-    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+def sh(args, cwd=None, check=True, input=None):
+    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, input=input)
     if check and r.returncode:
         raise RuntimeError(f"{' '.join(args[:3])} failed: {r.stderr.strip()[-1500:]}")
     return r.stdout
@@ -737,6 +744,45 @@ class Daemon:
     def comment(self, repo, number, body):
         sh(["gh", "issue", "comment", str(number), "-R", repo, "--body", f"{MARK}\n\n{body}"])
 
+    def publish_shots(self, t, summary):
+        """Upload the screenshots `summary` embeds from the worktree's SHOTS_DIR to SHOTS_BRANCH and point the
+        links there, so they render on the PR (also for private repos: the viewer's GitHub login fetches them)."""
+        refs = dict.fromkeys(SHOTS_RE.findall(summary))
+        if not refs:
+            return summary
+        repo, wt = t["repo"], Path(t["worktree"])
+        stamp = utcnow().strftime("%Y%m%d-%H%M%S")
+        try:
+            self.ensure_shots_branch(repo)
+        except Exception as e:
+            log.warning("%s: no %s branch: %s", t["key"], SHOTS_BRANCH, e)
+            return SHOTS_RE.sub(lambda m: f"]({m[1]}) _(upload failed)_", summary)
+        for rel, name in refs:
+            f = wt / rel
+            path = f"{t['number']}/{stamp}-{name}"
+            try:
+                body = {"message": f"Screenshot for #{t['number']}", "branch": SHOTS_BRANCH,
+                        "content": base64.b64encode(f.read_bytes()).decode()}
+                sh(["gh", "api", "-X", "PUT", f"repos/{repo}/contents/{path}", "--input", "-"], input=json.dumps(body))
+                new = f"https://github.com/{repo}/blob/{SHOTS_BRANCH}/{path}?raw=true"
+            except Exception as e:
+                log.warning("%s: screenshot %s not uploaded: %s", t["key"], rel, e)
+                new = f"{rel}) _(upload failed"
+            summary = summary.replace(f"]({rel})", f"]({new})")
+        return summary
+
+    def ensure_shots_branch(self, repo):
+        """Create SHOTS_BRANCH as a parentless commit with a README if the repo lacks it."""
+        if subprocess.run(["gh", "api", f"repos/{repo}/git/ref/heads/{SHOTS_BRANCH}"], capture_output=True).returncode == 0:
+            return
+        blob = gh_json("api", "-X", "POST", f"repos/{repo}/git/blobs", "-f", "encoding=utf-8",
+                       "-f", "content=Screenshots agentd attached to pull requests. Never merged.\n")["sha"]
+        tree = json.loads(sh(["gh", "api", "-X", "POST", f"repos/{repo}/git/trees", "--input", "-"], input=json.dumps(
+            {"tree": [{"path": "README.md", "mode": "100644", "type": "blob", "sha": blob}]})))["sha"]
+        commit = gh_json("api", "-X", "POST", f"repos/{repo}/git/commits", "-f", "message=agentd screenshots",
+                         "-f", f"tree={tree}")["sha"]
+        sh(["gh", "api", "-X", "POST", f"repos/{repo}/git/refs", "-f", f"ref=refs/heads/{SHOTS_BRANCH}", "-f", f"sha={commit}"])
+
     def notify(self, key, event, pr=None):
         """Tell the owner that task `key` reached `event` (a key of EVENTS); `pr` is its PR number, if any."""
         cmd = self.cfg.get("notify_cmd", ["notify-send", "agentd"])
@@ -963,6 +1009,12 @@ class Daemon:
             sh(["git", "worktree", "add", "-B", branch, str(wt), f"origin/{base}"], cwd=src)
             if rc.get("setup"):
                 sh(["bash", "-c", rc["setup"]], cwd=wt)
+        exclude = Path(sh(["git", "rev-parse", "--git-common-dir"], cwd=wt).strip())
+        exclude = (exclude if exclude.is_absolute() else wt / exclude) / "info" / "exclude"
+        if f"/{SHOTS_DIR}/" not in (exclude.read_text() if exclude.exists() else ""):
+            exclude.parent.mkdir(parents=True, exist_ok=True)
+            with exclude.open("a") as f:
+                f.write(f"\n/{SHOTS_DIR}/\n")
         self.put(key, repo=repo, number=issue["number"], item_id=item_id, title=issue["title"],
                  branch=branch, worktree=str(wt), base=base, session=None, pr=None,
                  phase="running", since=utcnow().isoformat())
@@ -1102,7 +1154,7 @@ class Daemon:
         args = ["claude", "-p", prompt, "--output-format", "json",
                 "--permission-mode", rc.get("permission_mode", self.cfg.get("permission_mode", "auto")),
                 "--settings", json.dumps(settings), "--mcp-config", str(mcp),
-                "--append-system-prompt", SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"]),
+                "--append-system-prompt", SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"], shots=SHOTS_DIR),
                 "--disallowedTools", *BASE_DISALLOWED, *rc.get("disallowed_tools", []),
                 "--allowedTools", "mcp__agentd__*", *rc.get("allowed_tools", [])]
         if model := t["model"] or rc.get("model", self.cfg.get("model")):  # the card's Model field wins
@@ -1159,7 +1211,7 @@ class Daemon:
             args = ["codex", "exec", "resume", *flags, session, "-"]
         else:
             args = ["codex", "exec", *flags, "-"]
-            prompt = SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"]) + "\n\n" + prompt
+            prompt = SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"], shots=SHOTS_DIR) + "\n\n" + prompt
         last.unlink(missing_ok=True)
         timeout = 60 * self.opt(rc, "timeout_minutes", 60)
         r = subprocess.run(args, cwd=t["worktree"], input=prompt, capture_output=True, text=True, timeout=timeout)
@@ -1214,6 +1266,7 @@ class Daemon:
             # gh's credential helper covers https remotes (ssh ones ignore it)
             sh(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
                 "push", "-u", "--force-with-lease", "origin", t["branch"]], cwd=t["worktree"])
+            summary = self.publish_shots(t, summary)
             if t["pr"]:
                 url = sh(["gh", "pr", "comment", str(t["pr"]), "-R", repo, "--body", f"{MARK}\n\n{summary}"]).strip()
                 if issue_feedback:

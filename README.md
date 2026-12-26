@@ -58,6 +58,11 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
 - A task with no commits, no verdict, or a rebase it can't finish goes to **Needs input** with a comment saying why. A failed run (crash, timeout, error) does too, with the error in the comment; move the card to **Ready** to retry.
 - The agent's session ID is stored in `~/.local/state/agentd/agentd.db`, so feedback rounds resume the same conversation.
 - Only comments by `owner` count as feedback. Daemon comments carry the `🤖 **agentd**` marker and are skipped.
+- Screenshots: for visible changes the agent saves PNGs in `.agentd-shots/` at the worktree root (git-ignored via
+  the repo's `info/exclude`) and embeds them as `![caption](.agentd-shots/name.png)`. Before posting, the daemon
+  uploads each one to the orphan branch `agentd-shots` in the task's repo (`<n>/<timestamp>-<name>`, never merged)
+  and points the link there; GitHub renders it for anyone who can read the repo, private ones included. A failed
+  upload leaves the local path and an "(upload failed)" note.
 - Agents always run without user hooks and without Co-Authored-By trailers. `git push`, `git fetch`, `systemctl` and `sudo` are denied.
 
 ### Restarts and closed cards
