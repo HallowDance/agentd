@@ -73,6 +73,7 @@ You are in a git worktree on branch {branch}. Nobody is watching the terminal.
   Never merge {base} into the branch, and don't re-create commits that are already on {base}.
 - Do not push, switch branches, touch other checkouts, or restart services. The daemon pushes and opens the PR.
 - Run the project's build/tests when they exist and say what you ran.
+- Work you notice outside this issue's scope goes in a new issue (the `create_issue` tool), not in this branch.
 - When the change is visible (UI, rendering, maps, art, cutscenes), take screenshots the way the repo's docs
   describe, save them as PNG files in `{shots}/` at the worktree root (never commit them), and embed them in your
   DONE description as `![caption]({shots}/name.png)`. The daemon uploads them. Skip this for invisible changes.
@@ -162,6 +163,7 @@ def git_common_dir(path):
 # --- coordination channel ----------------------------------------------------
 # The daemon serves newline-delimited JSON-RPC 2.0 on a Unix socket; `agentd mcp` is the stdio MCP server each
 # agent runs, and forwards its tool calls there. Every request carries `protocol` and the run's `token` in params.
+# Without a token (the owner's own Claude sessions) only OWNER_METHODS answer.
 
 PROTOCOL = 1
 TOOLS = [{"name": "fetch_base",
@@ -201,6 +203,13 @@ TOOLS += [
      "inputSchema": {"type": "object", "properties": {"since_id": {"type": "integer"}, "paths": _GLOBS},
                      "additionalProperties": False}},
 ]
+CREATE_ISSUE = ("Create a GitHub issue for agentd and put it on the board in Backlog with its fields filled. Use this "
+                "instead of `gh issue create`. Pick every field deliberately: an agent works on the card with the "
+                "Model it names, and the owner sorts the board by the rest. The owner moves it to Ready.")
+UPDATE_CARD = ("Set board fields (Model, Priority, Size, dates, ...) on an existing issue's card, or add it to an Epic. "
+               "An issue not on the board yet is added in Backlog. Status is never changed: the owner moves cards. "
+               "Use it to fill in cards that are missing values.")
+OWNER_METHODS = {"tools", "create_issue", "update_card"}
 LIVE = "phase not in ('done', 'epic') and worktree is not null"  # tasks that have (or had) an agent in a worktree
 
 
@@ -280,6 +289,7 @@ class Coord:
     UNKNOWN_TOKEN, UNSUPPORTED_PROTOCOL, FAILED = -32001, -32002, -32000
     MAX_PEERS, MAX_FILES, MAX_NOTES, MAX_GLOBS = 20, 50, 20, 50
     NOTE_CHARS, NOTES_PER_HOUR, MAX_TTL_MINUTES = 1000, 30, 24 * 60
+    ISSUES_PER_HOUR = 20
 
     def __init__(self, settings, db=None, db_lock=None):
         self.settings = settings
@@ -293,8 +303,11 @@ class Coord:
         self.fetched = {}  # (common dir, base) -> (monotonic time the last fetch ended, its error or None)
         self.file_locks = {}  # task key -> lock held while refreshing its changed files
         self.server = self.path = None
+        self.board = None  # set by the daemon; create_issue needs it
+        self.created = {}  # task key ("owner" without a token) -> times it created issues, for the rate limit
         self.methods = {"fetch_base": self.fetch_base, "peers": self.peers, "claim": self.claim,
-                        "release": self.release, "note": self.note, "notes": self.notes}
+                        "release": self.release, "note": self.note, "notes": self.notes, "tools": self.tools,
+                        "create_issue": self.create_issue, "update_card": self.update_card}
 
     # --- tokens ---
 
@@ -530,6 +543,46 @@ class Coord:
                             "(select key from tasks where phase in ('done', 'epic'))")
             self.db.commit()
 
+    # --- issues ---
+
+    def tools(self, task, params):
+        """The caller's MCP tools: an agent's (with a token) get the coordination tools and create_issue, the owner's
+        sessions create_issue and update_card. Their schemas come from the board's current fields."""
+        tools = list(TOOLS) if task["repo"] else []
+        if self.board:
+            help = self.settings().get("field_help")
+            tools.append({"name": "create_issue", "description": CREATE_ISSUE,
+                          "inputSchema": self.board.issue_schema(task["repo"], help)})
+            if not task["repo"]:
+                tools.append({"name": "update_card", "description": UPDATE_CARD,
+                              "inputSchema": self.board.card_schema(help)})
+        return {"tools": tools}
+
+    def create_issue(self, task, params):
+        if not self.board:
+            raise ValueError("no board to put the issue on")
+        args = {k: v for k, v in params.items() if k not in ("protocol", "token")}
+        now = self.clock()
+        with self.lock:
+            recent = [t for t in self.created.get(task["key"], []) if t > now - 3600]
+            if len(recent) >= self.ISSUES_PER_HOUR:
+                raise ValueError(f"rate limit: at most {self.ISSUES_PER_HOUR} issues per hour")
+            self.created[task["key"]] = recent
+        self.board.check_issue(args, task["repo"])  # nothing counts against the limit until it is valid
+        with self.lock:
+            self.created[task["key"]].append(now)
+        out = self.board.create_issue(args, task["repo"])
+        log.info("%s created %s#%s", task["key"], out["repo"], out["number"])
+        return out
+
+    def update_card(self, task, params):
+        """Only the owner's sessions: an agent changing cards (its own Model, say) is not wanted."""
+        if task["repo"] or not self.board:
+            raise ValueError("update_card is only for the owner's sessions")
+        out = self.board.update_card({k: v for k, v in params.items() if k not in ("protocol", "token")})
+        log.info("owner updated %s: %s", out["url"], out["fields"])
+        return out
+
     # --- rpc ---
 
     def handle(self, req):
@@ -549,6 +602,8 @@ class Coord:
             return rpc_error(rid, -32601, f"unknown method {req['method']!r}")
         with self.lock:
             task = self.tokens.get(params.get("token"))
+        if task is None and not params.get("token") and req["method"] in OWNER_METHODS:
+            task = {"key": "owner", "repo": None, "worktree": None, "base": None}
         if task is None:
             return rpc_error(rid, self.UNKNOWN_TOKEN, "unknown or expired token")
         try:
@@ -731,18 +786,37 @@ class Progress:
 
 
 class Board:
+    FIELDS_QUERY = """query($owner: String!, $number: Int!) { user(login: $owner) { projectV2(number: $number) {
+      fields(first: 50) { nodes { ... on ProjectV2FieldCommon { id name dataType }
+        ... on ProjectV2SingleSelectField { options { id name description } } } } } } }"""
+    SETTABLE = ("SINGLE_SELECT", "NUMBER", "DATE", "TEXT")  # field types item-edit can write
+    ISSUE_KEYS = ("repo", "title", "body", "labels", "parent")  # create_issue arguments that are not board fields
+
     def __init__(self, owner, number, progress="Progress"):
-        self.owner, self.number = owner, str(number)
+        self.owner, self.number, self.progress = owner, str(number), progress
         self.project_id = gh_json("project", "view", self.number, "--owner", owner, "--format", "json")["id"]
-        fields = gh_json("project", "field-list", self.number, "--owner", owner, "--format", "json")["fields"]
-        status = next(f for f in fields if f["name"] == "Status")
-        self.field_id = status["id"]
-        self.options = {o["name"]: o["id"] for o in status["options"]}
-        missing = [s for s in STATUSES if s not in self.options]
+        self.load_fields()
+
+    def load_fields(self):
+        """Read the board's fields: Status, the optional progress text field (a running card's runtime, ETA and
+        tokens), and `issue_fields`, the ones create_issue fills (by argument name, e.g. "target_date")."""
+        nodes = gh_json("api", "graphql", "-f", f"query={self.FIELDS_QUERY}", "-f", f"owner={self.owner}",
+                        "-F", f"number={self.number}")["data"]["user"]["projectV2"]["fields"]["nodes"]
+        fields = {f["name"]: f for f in nodes if f.get("dataType") in self.SETTABLE}
+        status = fields.get("Status") or {"options": []}
+        options = {o["name"]: o["id"] for o in status["options"]}
+        missing = [s for s in STATUSES if s not in options]
         if missing:
             raise SystemExit(f"Status field is missing options: {missing}")
-        # optional text field for a running card's runtime, ETA and tokens
-        self.progress_id = next((f["id"] for f in fields if f["name"] == progress and not f.get("options")), None)
+        progress = fields.get(self.progress)
+        issue_fields = {}
+        for name, f in fields.items():
+            arg = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+            if name not in ("Status", self.progress) and arg and arg not in self.ISSUE_KEYS:
+                issue_fields.setdefault(arg, f)
+        self.field_id, self.options = status["id"], options
+        self.progress_id = progress["id"] if progress and progress["dataType"] == "TEXT" else None
+        self.issue_fields = issue_fields
 
     # `gh project item-list` serves a stale Status for a while after an edit, which
     # would relaunch finished cards, so read the field through GraphQL instead.
@@ -788,6 +862,208 @@ class Board:
         sh(["gh", "project", "item-edit", "--id", item_id, "--project-id", self.project_id,
             "--field-id", self.field_id, "--single-select-option-id", self.options[status]])
 
+    def field_props(self, help=None):
+        """The board fields as schema properties -> (properties, names of the single-select ones). `help` maps field
+        names to guidance on picking a value."""
+        help, props, selects = help or {}, {}, []
+        for arg, f in self.issue_fields.items():
+            desc = f"The card's {f['name']} field."
+            if help.get(f["name"]):
+                desc += " " + help[f["name"]]
+            if f["dataType"] == "SINGLE_SELECT":
+                opts = f["options"]
+                if not opts:
+                    continue
+                said = "; ".join(f"{o['name']}: {o['description']}" for o in opts if o.get("description"))
+                props[arg] = {"type": "string", "enum": [o["name"] for o in opts],
+                              "description": desc + (f" ({said})" if said else "")}
+                selects.append(arg)
+            elif f["dataType"] == "NUMBER":
+                props[arg] = {"type": "number", "description": desc}
+            elif f["dataType"] == "DATE":
+                props[arg] = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$", "description": desc + " YYYY-MM-DD"}
+            else:
+                props[arg] = {"type": "string", "description": desc}
+        return props, selects
+
+    PARENT = {"type": "string", "description": "Epic to add this to as a sub-issue: \"#12\" in the same repo or "
+                                               "\"owner/name#12\""}
+
+    def issue_schema(self, repo=None, help=None):
+        """create_issue's input schema: every single-select field is required, from the board's current options;
+        the other fields are optional. `repo` is the default repo (required without one)."""
+        fields, selects = self.field_props(help)
+        props = {
+            "repo": {"type": "string", "description": "owner/name" + (f"; default {repo}" if repo else "")},
+            "title": {"type": "string", "description": "Short imperative title, e.g. \"Add CSV export to reports\""},
+            "body": {"type": "string", "description": "Markdown. The full brief for the agent that will work on it "
+                     "without you: goal, context, where in the code, acceptance criteria, what is out of scope."},
+            "labels": {"type": "array", "items": {"type": "string"}, "description": "Existing labels of the repo"},
+            "parent": self.PARENT, **fields}
+        required = ["title", "body"] if repo else ["repo", "title", "body"]
+        return {"type": "object", "properties": props, "required": required + selects, "additionalProperties": False}
+
+    def card_schema(self, help=None):
+        """update_card's input schema: the issue, then any board fields to set (Status stays the owner's)."""
+        fields, _ = self.field_props(help)
+        props = {"issue": {"type": "string", "description": "\"owner/name#12\" or an issue URL"},
+                 "parent": self.PARENT, **fields}
+        return {"type": "object", "properties": props, "required": ["issue"], "additionalProperties": False}
+
+    @staticmethod
+    def parse_ref(ref, repo=None):
+        """"#12", "12", "owner/name#12" or an issue URL -> (repo, number); None if it is none of those."""
+        ref = str(ref).strip()
+        if m := re.fullmatch(r"https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)/?", ref):
+            return m[1], int(m[2])
+        m = re.fullmatch(r"(?:([\w.-]+/[\w.-]+))?#?(\d+)", ref)
+        return (m[1] or repo, int(m[2])) if m and (m[1] or repo) else None
+
+    def check_args(self, args, schema, errors):
+        for k in args:
+            if k not in schema["properties"]:
+                errors.append(f"unknown argument {k!r}")
+        for k in schema["required"]:
+            if args.get(k) in (None, ""):
+                errors.append(f"`{k}` is required" + (f": one of {schema['properties'][k]['enum']}"
+                                                      if "enum" in schema["properties"].get(k, {}) else ""))
+
+    def check_parent(self, args, repo, errors):
+        if args.get("parent") in (None, ""):
+            return None
+        parent = self.parse_ref(args["parent"], repo)
+        if not parent:
+            errors.append(f"`parent` must be \"#12\" or \"owner/name#12\", not {args['parent']!r}")
+        return parent
+
+    def check_fields(self, args, errors):
+        """The board-field arguments in `args` -> {field name: value}; problems go to `errors`."""
+        values = {}
+        for arg, f in self.issue_fields.items():
+            v = args.get(arg)
+            if v in (None, ""):
+                continue
+            if f["dataType"] == "SINGLE_SELECT":
+                option = next((o for o in f["options"] if o["name"].lower() == str(v).lower()), None)
+                if option is None:
+                    errors.append(f"`{arg}` must be one of {[o['name'] for o in f['options']]}, not {v!r}")
+                    continue
+                v = option["name"]
+            elif f["dataType"] == "NUMBER":
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    errors.append(f"`{arg}` must be a number")
+                    continue
+            elif f["dataType"] == "DATE":
+                try:
+                    datetime.strptime(str(v), "%Y-%m-%d")
+                except ValueError:
+                    errors.append(f"`{arg}` must be a date as YYYY-MM-DD, not {v!r}")
+                    continue
+            elif not isinstance(v, str):
+                errors.append(f"`{arg}` must be a string")
+                continue
+            values[f["name"]] = v
+        return values
+
+    def check_issue(self, args, repo=None):
+        """Validate create_issue `args` against the schema -> (repo, title, body, labels, parent, {field: value}).
+        Raises ValueError naming every problem, before anything is created."""
+        errors = []
+        self.check_args(args, self.issue_schema(repo), errors)
+        repo = args.get("repo") or repo
+        if repo and not re.fullmatch(r"[\w.-]+/[\w.-]+", str(repo)):
+            errors.append(f"`repo` must be owner/name, not {repo!r}")
+        title, body = args.get("title"), args.get("body")
+        if title is not None and (not isinstance(title, str) or not title.strip() or len(title) > 256):
+            errors.append("`title` must be a non-empty string of at most 256 characters")
+        if body is not None and not isinstance(body, str):
+            errors.append("`body` must be a string")
+        labels = args.get("labels") or []
+        if not isinstance(labels, list) or not all(isinstance(x, str) and x.strip() for x in labels):
+            errors.append("`labels` must be a list of label names")
+        parent = self.check_parent(args, repo, errors)
+        values = self.check_fields(args, errors)
+        if errors:
+            raise ValueError("; ".join(errors))
+        return repo, title.strip(), body, [x.strip() for x in labels], parent, values
+
+    def check_card(self, args):
+        """Validate update_card `args` -> (repo, number, parent, {field: value}); ValueError naming every problem."""
+        errors = []
+        self.check_args(args, self.card_schema(), errors)
+        ref = self.parse_ref(args["issue"]) if args.get("issue") not in (None, "") else None
+        if args.get("issue") not in (None, "") and not ref:
+            errors.append(f"`issue` must be \"owner/name#12\" or an issue URL, not {args['issue']!r}")
+        parent = self.check_parent(args, ref and ref[0], errors)
+        values = self.check_fields(args, errors)
+        if not errors and not values and not parent:
+            errors.append("nothing to set: pass at least one field or `parent`")
+        if errors:
+            raise ValueError("; ".join(errors))
+        return *ref, parent, values
+
+    def set_fields(self, item, node, values, parent, done):
+        """Set `values` ({field name: value}) on board item `item` and add issue `node` to `parent`, recording what
+        was set in `done` -> the problems, as warnings."""
+        warnings = []
+        for name, v in values.items():
+            f = next(f for f in self.issue_fields.values() if f["name"] == name)
+            if f["dataType"] == "SINGLE_SELECT":
+                flag = ["--single-select-option-id", next(o["id"] for o in f["options"] if o["name"] == v)]
+            else:
+                flag = [{"NUMBER": "--number", "DATE": "--date"}.get(f["dataType"], "--text"), str(v)]
+            try:
+                sh(["gh", "project", "item-edit", "--id", item, "--project-id", self.project_id,
+                    "--field-id", f["id"], *flag])
+                done[name] = v
+            except RuntimeError as e:
+                warnings.append(f"{name} not set: {e}")
+        if parent:
+            try:
+                pid = gh_json("issue", "view", str(parent[1]), "-R", parent[0], "--json", "id")["id"]
+                q = "mutation($p: ID!, $c: ID!) { addSubIssue(input: {issueId: $p, subIssueId: $c}) { issue { id } } }"
+                sh(["gh", "api", "graphql", "-f", f"query={q}", "-f", f"p={pid}", "-f", f"c={node}"])
+                done["Parent issue"] = f"{parent[0]}#{parent[1]}"
+            except RuntimeError as e:
+                warnings.append(f"not added to {parent[0]}#{parent[1]}: {e}")
+        return warnings
+
+    def create_issue(self, args, repo=None):
+        """Create the issue, put it on the board in Backlog and fill its fields -> what was done. Problems after the
+        issue exists (a field that could not be set, a missing Epic) are reported, not raised."""
+        repo, title, body, labels, parent, values = self.check_issue(args, repo)
+        cmd = ["gh", "issue", "create", "-R", repo, "--title", title, "--body", body or ""]
+        for label in labels:
+            cmd += ["--label", label]
+        url = sh(cmd).strip().splitlines()[-1]
+        number = int(url.rstrip("/").rsplit("/", 1)[1])
+        node = gh_json("issue", "view", str(number), "-R", repo, "--json", "id")["id"]
+        item = self.add(node)
+        self.set_status(item, "Backlog")
+        done = {"Status": "Backlog"}
+        warnings = self.set_fields(item, node, values, parent, done)
+        return {"url": url, "repo": repo, "number": number, "fields": done, "warnings": warnings}
+
+    ITEM_QUERY = """query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) {
+      issue(number: $number) { id projectItems(first: 50) { nodes { id project { id } } } } } }"""
+
+    def update_card(self, args):
+        """Set board fields on an existing issue's card; an issue not on the board yet is added in Backlog."""
+        repo, number, parent, values = self.check_card(args)
+        owner, name = repo.split("/")
+        issue = gh_json("api", "graphql", "-f", f"query={self.ITEM_QUERY}", "-f", f"owner={owner}",
+                        "-f", f"name={name}", "-F", f"number={number}")["data"]["repository"]["issue"]
+        if not issue:
+            raise ValueError(f"no issue {repo}#{number}")
+        item = next((n["id"] for n in issue["projectItems"]["nodes"] if n["project"]["id"] == self.project_id), None)
+        done = {}
+        if item is None:
+            item = self.add(issue["id"])
+            self.set_status(item, "Backlog")
+            done["Status"] = "Backlog"
+        warnings = self.set_fields(item, issue["id"], values, parent, done)
+        return {"url": f"https://github.com/{repo}/issues/{number}", "fields": done, "warnings": warnings}
+
     def set_progress(self, item_id, text):
         if self.progress_id:
             sh(["gh", "project", "item-edit", "--id", item_id, "--project-id", self.project_id,
@@ -813,6 +1089,7 @@ class Daemon:
         self.fb_seen = {}  # task key -> GitHub time of the newest feedback handed to its next run
         self.progress = {}  # task key -> Progress of its running job
         self.coord = Coord(lambda: self.cfg, self.db, self.lock)
+        self.coord.board = self.board
         self.coord.serve(socket_path())
 
     # --- state ---------------------------------------------------------------
@@ -1003,6 +1280,10 @@ class Daemon:
             self.coord.prune()
         except sqlite3.Error:
             log.exception("pruning claims and notes failed")
+        try:  # new fields and options reach create_issue and the progress field without a restart
+            self.board.load_fields()
+        except (RuntimeError, ValueError, KeyError, SystemExit) as e:
+            log.warning("re-reading the board's fields failed; keeping the previous ones: %s", e)
         items = self.board.items()
         cards = {self.key(it["content"]): it for it in items if (it.get("content") or {}).get("type") == "Issue"}
         for key, it in cards.items():
@@ -1545,8 +1826,8 @@ def tool_result(text, error=False):
     return {"content": [{"type": "text", "text": text}], "isError": error}
 
 
-def daemon_call(path, token, method, arguments):
-    """Forward one tool call to the daemon -> an MCP tool result; an unreachable daemon is an error result."""
+def daemon_request(path, token, method, arguments):
+    """One request to the daemon -> (result, None), or (None, error message) when it fails or is unreachable."""
     req = {"jsonrpc": "2.0", "id": 1, "method": method, "params": {**arguments, "protocol": PROTOCOL, "token": token}}
     try:
         with socket.socket(socket.AF_UNIX) as s:
@@ -1555,15 +1836,22 @@ def daemon_call(path, token, method, arguments):
             s.sendall(json.dumps(req).encode() + b"\n")
             resp = json.loads(s.makefile("rb").readline())
     except (OSError, ValueError) as e:
-        return tool_result(f"agentd daemon unreachable at {path}: {e}", error=True)
+        return None, f"agentd daemon unreachable at {path}: {e}"
     if "error" in resp:
-        return tool_result(f"agentd: {resp['error'].get('message')}", error=True)
-    return tool_result(json.dumps(resp.get("result")))
+        return None, f"agentd: {resp['error'].get('message')}"
+    return resp.get("result"), None
+
+
+def daemon_call(path, token, method, arguments):
+    """Forward one tool call to the daemon -> an MCP tool result; an unreachable daemon is an error result."""
+    result, error = daemon_request(path, token, method, arguments)
+    return tool_result(error, error=True) if error else tool_result(json.dumps(result))
 
 
 def mcp():
     """`agentd mcp`: a stdio MCP server (one JSON-RPC message per line) that forwards tool calls to the daemon.
-    It keeps no state; AGENTD_TOKEN and AGENTD_SOCKET come from the agent's MCP config."""
+    It keeps no state; AGENTD_TOKEN and AGENTD_SOCKET come from the agent's MCP config. Without AGENTD_TOKEN (the
+    owner's own sessions) it offers only create_issue and update_card."""
     token, path = os.environ.get("AGENTD_TOKEN", ""), os.environ.get("AGENTD_SOCKET") or str(socket_path())
 
     def send(msg):
@@ -1587,8 +1875,11 @@ def mcp():
                 "serverInfo": {"name": "agentd", "version": str(PROTOCOL)}}})
         elif method == "ping":
             send({"jsonrpc": "2.0", "id": rid, "result": {}})
-        elif method == "tools/list":
-            send({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}})
+        elif method == "tools/list":  # create_issue's schema comes from the board, so ask the daemon
+            result, error = daemon_request(path, token, "tools", {})
+            if error:
+                log.warning("%s", error)
+            send({"jsonrpc": "2.0", "id": rid, "result": result or {"tools": TOOLS if token else []}})
         elif method == "tools/call":
             send({"jsonrpc": "2.0", "id": rid,
                   "result": daemon_call(path, token, params.get("name"), params.get("arguments") or {})})
