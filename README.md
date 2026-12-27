@@ -146,6 +146,37 @@ Closing an issue or merging a PR is noticed on the next poll.
   `clean = "cargo clean --manifest-path server/Cargo.toml"`. It runs again only after the task's next agent turn
   has parked it again. It must free build output only: the worktree stays in use.
 
+### Post-merge hook
+
+Some repos run straight from their local clone (a game server, a wiki). To keep that clone in step with the remote,
+give the repo a `post_merge` command:
+
+```toml
+[repos."me/game"]
+path = "~/src/game"
+post_merge = "git pull --ff-only && cargo build --release --manifest-path server/Cargo.toml"
+# post_merge_timeout_minutes = 15
+```
+
+- **When.** After the daemon merges a PR because you moved the card to Done, and when it notices a PR merged on
+  GitHub (the PR's state, or its issue closed by the merge). Without `post_merge` nothing runs.
+- **How.** The daemon first fetches the PR's base branch in the clone (so a `git pull` sees the merge), then runs
+  `bash -c "<post_merge>"` with the clone's `path` as the working directory, in a background thread: polling and
+  other cards carry on meanwhile. One run per repo at a time. PRs that merge in the same poll, or while a run is
+  going, share one more run after it, never one each. After `post_merge_timeout_minutes` (default 15) the command's
+  whole process group is killed.
+- **Log.** Each run is appended to `~/.local/state/agentd/post_merge/<owner>-<repo>.log`: a timestamped header with
+  the PR numbers and the command, then its stdout and stderr, then the exit code (or the timeout) and how long it took.
+- **Success** is a log line. **Failure** (non-zero exit, timeout, or e.g. `git pull --ff-only` refusing because the
+  clone has local changes or has diverged) sends a 🔴 *Post-merge hook failed* notification and comments on each
+  merged issue with the exit code and the last 40 lines of output. It is never retried, and agentd never resets,
+  stashes or force-updates the clone: fix it by hand.
+
+The command runs non-interactively as you, with no terminal. A step that needs `sudo`, such as restarting a system
+service, has to be set up by you beforehand, e.g. with a `NOPASSWD` sudoers rule for exactly that command, or by
+running the service as a systemd user unit (`systemctl --user restart ...`). agentd does not work around a password
+prompt; the step fails and you get the failure report.
+
 ### Status and notifications
 
 `agentd status` reads the database, so it works while the daemon runs or not. One line per task, tab-separated:
@@ -179,6 +210,7 @@ Each time a task changes state, `notify_cmd` runs with `<task> <event>` appended
 | ✅ | Done | The issue or PR is closed and the worktree cleaned up (also an Epic finishing) |
 | ⏳ | Waiting for usage | Every agent is out of usage; the card waits in Ready |
 | 🔁 | Interrupted by a restart | A Codex task was parked by a daemon restart |
+| 🔴 | Post-merge hook failed | The repo's [`post_merge`](#post-merge-hook) command failed or timed out |
 
 The Telegram message has three lines: the emoji and status in bold, the issue as a short link plus its title, and the PR link when there is one.
 
@@ -396,7 +428,7 @@ Claude can't run `git fetch` (denied in `BASE_DISALLOWED`), so `fetch_base` is i
 | `notes_retention_days` | 7 | | See [Coordination](#config-keys) |
 | `[telegram]` `chat_id`, `token_file` | none; `~/.config/agentd/telegram-token` | | See [Setup](#setup) |
 
-Only in a repo table: `path` (a specific local clone), `base` (default: origin's HEAD branch), `setup` (shell command run once in each new worktree), `clean` (shell command that frees build output in an idle worktree, see [Worktree cleanup](#worktree-cleanup)), `allowed_tools` and `disallowed_tools` (extra Claude tool rules; `git push`, `git fetch`, `systemctl` and `sudo` stay denied).
+Only in a repo table: `path` (a specific local clone), `base` (default: origin's HEAD branch), `setup` (shell command run once in each new worktree), `clean` (shell command that frees build output in an idle worktree, see [Worktree cleanup](#worktree-cleanup)), `post_merge` and `post_merge_timeout_minutes` (see [Post-merge hook](#post-merge-hook)), `allowed_tools` and `disallowed_tools` (extra Claude tool rules; `git push`, `git fetch`, `systemctl` and `sudo` stay denied).
 
 ## Requirements
 
@@ -490,6 +522,7 @@ agentd stores no credentials of its own, apart from the optional Telegram bot to
 | `~/.local/state/agentd/mcp-<owner>-<repo>-<n>.json` | The Claude MCP config of a running turn, mode 0600, deleted when the turn ends |
 | `~/.local/state/agentd/codex-<owner>-<repo>-<n>.txt` | Codex's last message of a running turn |
 | `~/.local/state/agentd/leftovers/<repo>-<n>.patch` | Uncommitted tracked changes of a worktree removed at cleanup |
+| `~/.local/state/agentd/post_merge/<owner>-<repo>.log` | Output of each [post-merge hook](#post-merge-hook) run |
 | `~/.config/agentd/telegram-token` | Optional bot token, `chmod 600` |
 | `worktree_root` (default `~/agents/worktrees`) | One git worktree per issue |
 
@@ -501,6 +534,8 @@ Agents run unattended with `permission_mode` (default `auto`) and your local cre
 - Only comments by `owner` are passed to the agent as feedback. Comments by anyone else are ignored.
 - `git push`, `git fetch`, `systemctl` and `sudo` are always denied for Claude (Codex: see [Codex fallback](#codex-fallback)). Tighten things further per repo with `disallowed_tools`, or use `permission_mode = "acceptEdits"`.
 - The `setup` command from the config runs through `bash` in every new worktree, and `clean` in idle ones.
+- The `post_merge` command runs through `bash` in the repo's main clone after each merge, as you. Anything merged
+  there (including what an agent wrote) is what it builds and runs, so review PRs as code you deploy.
 
 ## Development
 

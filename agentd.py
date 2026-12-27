@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import secrets
+import signal
 import socket
 import socketserver
 import sqlite3
@@ -57,7 +58,8 @@ AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
 # Notification event -> (emoji, label) for the Telegram message's first line.
 EVENTS = {"ready for review": ("🟣", "In review"), "needs input": ("🟠", "Needs input"), "failed": ("🔴", "Failed"),
           "done": ("✅", "Done"), "waiting for usage": ("⏳", "Waiting for usage"),
-          "interrupted by a restart": ("🔁", "Interrupted by a restart")}
+          "interrupted by a restart": ("🔁", "Interrupted by a restart"),
+          "post-merge failed": ("🔴", "Post-merge hook failed")}
 SHOTS_DIR = ".agentd-shots"   # agent screenshots, uploaded by the daemon and linked from the PR
 SHOTS_BRANCH = "agentd-shots"  # orphan branch in the task's repo that holds them; never merged
 SHOTS_RE = re.compile(r"\]\((" + re.escape(SHOTS_DIR) + r"/([\w.-]+\.(?:png|jpe?g|gif|webp)))\)")
@@ -788,6 +790,117 @@ class Progress:
         return " · ".join(parts)
 
 
+def run_hook(cmd, cwd, timeout):
+    """`bash -c cmd` in `cwd`, in its own process group -> (exit code, stdout and stderr interleaved). The exit code
+    is None when it ran past `timeout` seconds; then the whole group is killed."""
+    p = subprocess.Popen(["bash", "-c", cmd], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        return p.returncode, out
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            out, _ = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:  # something outside the group still holds the pipe
+            p.kill()
+            out = ""
+        return None, out
+
+
+class PostMerge:
+    """Runs a repo's `post_merge` command in its main clone after its PRs merge, so a deployment that runs from the
+    clone stays in step with the remote.
+
+    Runs happen in a background thread, one at a time per repo. PRs that merge in the same poll, or while a run is
+    going, share the next run. A failed run is reported on each merged issue and never retried."""
+
+    LOG_DIR = STATE_DIR / "post_merge"
+    TAIL_LINES = 40
+
+    def __init__(self, fetch, comment, notify, log_dir=None):
+        self.fetch, self.comment, self.notify = fetch, comment, notify  # Coord.fetch, Daemon.comment, Daemon.notify
+        self.log_dir = Path(log_dir or self.LOG_DIR)
+        self.lock = threading.Lock()
+        self.pending = {}  # repo -> {"rc": its repo table, "tasks": [merged tasks]} waiting for the next run
+        self.threads = {}  # repo -> the thread running its hook
+
+    def add(self, repo, rc, t):
+        """Queue a run for `repo` because task `t`'s PR merged. Nothing without `post_merge` in `rc`."""
+        if not rc.get("post_merge"):
+            return
+        with self.lock:
+            p = self.pending.setdefault(repo, {"tasks": []})
+            p["rc"] = rc  # the newest config wins
+            if all(x["key"] != t["key"] for x in p["tasks"]):
+                p["tasks"].append({"key": t["key"], "number": t["number"], "pr": t["pr"], "base": t["base"]})
+
+    def start(self):
+        """Start a thread for each repo with merges queued and no run going. The daemon calls it after each poll;
+        a running thread picks up what was queued meanwhile by itself."""
+        with self.lock:
+            for repo in self.pending:
+                if repo not in self.threads:
+                    th = threading.Thread(target=self.loop, args=(repo,), daemon=True, name=f"post_merge {repo}")
+                    self.threads[repo] = th
+                    th.start()
+
+    def loop(self, repo):
+        while True:
+            with self.lock:
+                batch = self.pending.pop(repo, None)
+                if batch is None:
+                    del self.threads[repo]
+                    return
+            try:
+                self.run(repo, batch["rc"], batch["tasks"])
+            except Exception:
+                log.exception("%s: post_merge failed", repo)
+
+    def log_path(self, repo):
+        return self.log_dir / f"{repo.replace('/', '-')}.log"
+
+    def run(self, repo, rc, tasks):
+        src = Path(rc["path"]).expanduser()
+        base = rc.get("base") or tasks[-1]["base"]
+        prs = ", ".join(f"#{x['pr']}" for x in tasks)
+        try:  # so a `git pull` in the hook sees the merge
+            self.fetch(git_common_dir(src), base)
+        except Exception as e:
+            log.warning("%s: fetch before post_merge failed: %s", repo, e)
+        minutes = float(rc.get("post_merge_timeout_minutes", 15))
+        log.info("%s: running post_merge for PR %s in %s", repo, prs, src)
+        began = time.monotonic()
+        code, out = run_hook(rc["post_merge"], src, minutes * 60)
+        took = time.monotonic() - began
+        what = f"timed out after {minutes:g} minutes" if code is None else f"exited with code {code}"
+        path = self.log_path(repo)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if out and not out.endswith("\n"):
+            out += "\n"
+        with path.open("a") as f:
+            f.write(f"=== {utcnow().isoformat(timespec='seconds')} PR {prs}\n$ {rc['post_merge']}\n{out}"
+                    f"--- {what} after {took:.1f}s\n\n")
+        if code == 0:
+            log.info("%s: post_merge for PR %s done in %.0fs", repo, prs, took)
+            return
+        log.warning("%s: post_merge for PR %s %s; output in %s", repo, prs, what, path)
+        tail = "\n".join(out.rstrip().splitlines()[-self.TAIL_LINES:]) or "(no output)"
+        fence = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", tail)), default=0))
+        for x in tasks:
+            body = (f"The `post_merge` command for {repo} {what} after PR #{x['pr']} merged. I left the clone at "
+                    f"`{src}` as it is and won't retry: fix it there by hand. The full output is in `{path}`.\n\n"
+                    f"Last {self.TAIL_LINES} lines:\n\n{fence}\n{tail}\n{fence}")
+            try:
+                self.comment(repo, x["number"], body)
+            except Exception as e:
+                log.warning("%s: post_merge failure comment failed: %s", x["key"], e)
+            self.notify(x["key"], "post-merge failed", x["pr"])
+
+
 class Board:
     FIELDS_QUERY = """query($owner: String!, $number: Int!) { user(login: $owner) { projectV2(number: $number) {
       fields(first: 50) { nodes { ... on ProjectV2FieldCommon { id name dataType }
@@ -1095,6 +1208,7 @@ class Daemon:
         self.coord = Coord(lambda: self.cfg, self.db, self.lock)
         self.coord.board = self.board
         self.coord.serve(socket_path())
+        self.hooks = PostMerge(self.coord.fetch, self.comment, self.notify)
 
     # --- state ---------------------------------------------------------------
 
@@ -1315,6 +1429,8 @@ class Daemon:
                 continue
             if t and t["phase"] not in ("done", "epic") and c.get("state") == "CLOSED" and status != "Done":
                 log.info("%s was closed; moving the card to Done", key)
+                if t["pr"] and self.pr_state(t) == "MERGED":  # its PR's "Closes #n" closed it
+                    self.merged(t)
                 self.board.set_status(it["id"], "Done")
                 self.cleanup(t)
                 continue
@@ -1347,9 +1463,10 @@ class Daemon:
     def pr_closed(self, t, item_id):
         """Handle a PR that is no longer open: merged -> Done; closed unmerged -> Needs input, and the next DONE
         opens a new PR. True when it was handled."""
-        state = gh_json("pr", "view", str(t["pr"]), "-R", t["repo"], "--json", "state")["state"]
+        state = self.pr_state(t)
         if state == "MERGED":
             log.info("%s: PR #%s merged; moving the card to Done", t["key"], t["pr"])
+            self.merged(t)
             self.board.set_status(item_id, "Done")
             self.cleanup(t)
         elif state == "CLOSED":
@@ -1363,7 +1480,10 @@ class Daemon:
         """The owner moved the card to Done: merge its open PR (rebasing once if GitHub refuses). True when the PR
         is no longer open; False puts the card back In review with the reason on the issue."""
         repo, pr = t["repo"], t["pr"]
-        if gh_json("pr", "view", str(pr), "-R", repo, "--json", "state")["state"] != "OPEN":
+        state = self.pr_state(t)
+        if state != "OPEN":
+            if state == "MERGED":  # merged on GitHub before the card got here
+                self.merged(t)
             return True
         method = self.repo_conf(repo).get("merge_method", self.cfg.get("merge_method", "merge"))
         for retry in (False, True):
@@ -1371,6 +1491,7 @@ class Daemon:
                                capture_output=True, text=True)
             if not r.returncode:
                 log.info("%s: merged PR #%s from the board", t["key"], pr)
+                self.merged(t)
                 return True
             err = (r.stderr or r.stdout).strip()[-1000:]
             if retry or not (t["worktree"] and Path(t["worktree"]).exists() and self.rebase(t)):
@@ -1383,6 +1504,13 @@ class Daemon:
         self.board.set_status(item_id, "In review")
         self.notify(t["key"], "failed", pr)
         return False
+
+    def merged(self, t):
+        """Task `t`'s PR merged: queue its repo's post_merge hook, if it has one (it starts after the poll)."""
+        try:
+            self.hooks.add(t["repo"], self.repo_conf(t["repo"]), t)
+        except Exception as e:
+            log.warning("%s: post_merge not queued: %s", t["key"], e)
 
     def key(self, c):
         repo = c.get("repository", "")
@@ -1957,6 +2085,7 @@ class Daemon:
                 self.tick()
             except Exception:
                 log.exception("tick failed")
+            self.hooks.start()
             time.sleep(poll)
 
 
