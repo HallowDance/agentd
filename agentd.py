@@ -76,7 +76,8 @@ You are in a git worktree on branch {branch}. Nobody is watching the terminal.
   your turns. Call the `fetch_base` tool for a newer one, never `git fetch`.
   Never merge {base} into the branch, and don't re-create commits that are already on {base}.
 - Do not push, switch branches, touch other checkouts, or restart services. The daemon pushes and opens the PR.
-- Run the project's build/tests when they exist and say what you ran.
+- Run the build and the fast checks the repo's docs name for development, and say what you ran. Skip slow
+  end-to-end suites (smoke runs, test servers started only to test) unless the repo's docs ask for them per change.
 - Work you notice outside this issue's scope goes in a new issue (the `create_issue` tool), not in this branch.
 - When the change is visible (UI, rendering, maps, art, cutscenes), take screenshots the way the repo's docs
   describe, save them as PNG files in `{shots}/` at the worktree root (never commit them), and embed them in your
