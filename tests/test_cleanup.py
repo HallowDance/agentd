@@ -1,0 +1,242 @@
+"""Tests for worktree cleanup: forced removal, saved patches, retries, the sweep and the idle `clean`.
+
+Run with `python3 -m unittest discover -s tests`."""
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import agentd  # noqa: E402
+
+
+def git(*args, cwd):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.src = self.tmp / "r"
+        self.src.mkdir()
+        git("init", "-q", "-b", "main", cwd=self.src)
+        git("config", "user.email", "t@t", cwd=self.src)
+        git("config", "user.name", "t", cwd=self.src)
+        (self.src / "a.txt").write_text("one\n")
+        git("add", ".", cwd=self.src)
+        git("commit", "-qm", "init", cwd=self.src)
+        leftovers = mock.patch.object(agentd, "LEFTOVERS", self.tmp / "leftovers")
+        leftovers.start()
+        self.addCleanup(leftovers.stop)
+        self.d = self.daemon()
+
+    def daemon(self):
+        d = agentd.Daemon.__new__(agentd.Daemon)  # just enough of a daemon for cleanup(), sweep() and trim()
+        d.db, d.lock = agentd.open_db(":memory:"), threading.Lock()
+        self.addCleanup(d.db.close)
+        d.cfg, d.repos, d.running = {}, {}, {}
+        d.root = self.tmp / "worktrees"
+        d.root.mkdir()
+        d.coord = type("C", (), {"drop_claims": lambda *a: None})()
+        d.notified = []
+        d.notify = lambda key, event, pr=None: d.notified.append((key, event))
+        d.repo_conf = lambda repo: {"path": str(self.src)}
+        d.pr_state = lambda t: "MERGED"
+        return d
+
+    def worktree(self, n, phase="review", pr=None, **kw):
+        """A worktree like agentd's, with a setup symlink and build output, and its task row."""
+        wt, branch = self.d.root / f"r-{n}", f"agent/{n}-x"
+        git("worktree", "add", "-q", "-b", branch, str(wt), "main", cwd=self.src)
+        (wt / "venv").symlink_to(self.tmp)
+        (wt / "target" / "debug").mkdir(parents=True)
+        (wt / "target" / "debug" / "app").write_text("binary")
+        self.d.put(f"o/r#{n}", repo="o/r", number=n, branch=branch, worktree=str(wt), base="main", pr=pr,
+                   phase=phase, since=agentd.utcnow().isoformat(), **kw)
+        return wt, branch
+
+    def branches(self):
+        return git("branch", "--format=%(refname:short)", cwd=self.src).split()
+
+
+class Cleanup(Base):
+    def test_forced_removal_with_untracked_files(self):
+        wt, branch = self.worktree(1, pr=5)
+        with self.assertLogs(agentd.log, "INFO") as logs:
+            self.assertTrue(self.d.cleanup(self.d.get("o/r#1")))
+        self.assertFalse(wt.exists())
+        self.assertNotIn(branch, self.branches())
+        self.assertEqual(self.d.get("o/r#1")["phase"], "done")
+        self.assertIn("cleaned up o/r#1", "\n".join(logs.output))
+        self.assertEqual(self.d.notified, [("o/r#1", "done")])
+        self.assertFalse((self.tmp / "leftovers").exists())  # nothing tracked changed: no patch
+        self.assertTrue(self.tmp.exists())  # the symlink's target survives
+
+    def test_branch_kept_when_the_pr_was_not_merged(self):
+        wt, branch = self.worktree(1, pr=5)
+        self.d.pr_state = lambda t: "CLOSED"
+        self.d.cleanup(self.d.get("o/r#1"))
+        self.assertFalse(wt.exists())
+        self.assertIn(branch, self.branches())
+
+    def test_branch_deleted_without_a_pr(self):
+        wt, branch = self.worktree(1)
+        self.d.pr_state = lambda t: self.fail("no PR to ask about")
+        self.d.cleanup(self.d.get("o/r#1"))
+        self.assertNotIn(branch, self.branches())
+
+    def test_tracked_changes_are_saved_as_a_patch(self):
+        wt, _ = self.worktree(1)
+        (wt / "a.txt").write_text("two\n")
+        (wt / "b.txt").write_text("new\n")
+        git("add", "b.txt", cwd=wt)
+        with self.assertLogs(agentd.log, "WARNING"):
+            self.d.cleanup(self.d.get("o/r#1"))
+        self.assertFalse(wt.exists())
+        patch = (self.tmp / "leftovers" / "r-1.patch").read_text()
+        self.assertIn("+two", patch)
+        self.assertIn("+new", patch)
+        self.assertNotIn("target", patch)
+        r = subprocess.run(["git", "apply", "--check"], cwd=self.src, input=patch, text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_failed_removal_is_retried_by_the_sweep(self):
+        wt, branch = self.worktree(1, pr=5)
+        git("worktree", "lock", str(wt), cwd=self.src)  # --force once does not remove a locked worktree
+        with self.assertLogs(agentd.log, "INFO") as logs:
+            self.assertFalse(self.d.cleanup(self.d.get("o/r#1")))
+        self.assertNotIn("cleaned up", "\n".join(logs.output))
+        self.assertTrue(wt.exists())
+        self.assertIn(branch, self.branches())
+        t = self.d.get("o/r#1")
+        self.assertEqual((t["phase"], t["cleanup_failed"]), ("done", 1))
+
+        with self.assertLogs(agentd.log, "WARNING"):
+            self.d.sweep()  # still locked
+        self.assertTrue(wt.exists())
+        git("worktree", "unlock", str(wt), cwd=self.src)
+        with self.assertLogs(agentd.log, "INFO") as logs:
+            self.d.sweep()
+        self.assertIn("cleaned up o/r#1", "\n".join(logs.output))
+        self.assertFalse(wt.exists())
+        self.assertNotIn(branch, self.branches())
+        self.assertEqual(self.d.get("o/r#1")["cleanup_failed"], 0)
+        self.assertEqual(self.d.notified, [("o/r#1", "done")])  # notified once
+
+    def test_sweep_skips_live_tasks(self):
+        running, _ = self.worktree(1, phase="running")
+        waiting, _ = self.worktree(2, phase="waiting")
+        review, _ = self.worktree(3, phase="review", pr=7)
+        interrupted, _ = self.worktree(4, phase="interrupted")
+        starting = self.d.root / "r-5"  # its job made the worktree but hasn't written its task yet
+        git("worktree", "add", "-q", "-b", "agent/5-x", str(starting), "main", cwd=self.src)
+        self.d.running = {"o/r#5": None}
+        merged, _ = self.worktree(6, phase="review", pr=8)
+        open_pr, _ = self.worktree(9, phase="review", pr=9)
+        self.d.pr_state = lambda t: "OPEN" if t["pr"] == 9 else "MERGED"
+        cards = {"o/r#3": {"status": "In review"}, "o/r#6": {"status": "Done"}, "o/r#9": {"status": "Done"}}
+        self.d.sweep(cards)
+        for wt in (running, waiting, review, interrupted, starting, open_pr):
+            self.assertTrue(wt.exists(), wt)
+        self.assertFalse(merged.exists())
+        self.assertEqual(self.d.get("o/r#6")["phase"], "done")
+
+    def test_sweep_removes_orphans_only_under_the_root(self):
+        orphan = self.d.root / "r-7"
+        git("worktree", "add", "-q", "-b", "agent/7-x", str(orphan), "main", cwd=self.src)
+        (orphan / "venv").symlink_to(self.tmp)
+        (orphan / "a.txt").write_text("edited\n")
+        outside = self.tmp / "elsewhere"
+        git("worktree", "add", "-q", "-b", "agent/8-x", str(outside), "main", cwd=self.src)
+        plain = self.d.root / "notes"  # not a git worktree
+        plain.mkdir()
+        (self.d.root / "link").symlink_to(outside)
+        with self.assertLogs(agentd.log, "INFO"):
+            self.d.sweep()
+        self.assertFalse(orphan.exists())
+        self.assertIn("+edited", (self.tmp / "leftovers" / "r-7.patch").read_text())
+        self.assertTrue(outside.exists())
+        self.assertTrue(plain.exists())
+        self.assertIn("agent/7-x", self.branches())  # an orphan's branch is not known to be merged
+
+    def test_sweep_runs_hourly(self):
+        calls = []
+        self.d.sweep = lambda cards=None: (calls.append(1), setattr(self.d, "swept_at", agentd.time.monotonic()))
+        self.d.swept_at = None
+        self.d.cfg = {}
+        self.d.coord = type("C", (), {"prune": lambda s: None})()
+        self.d.board = type("B", (), {"load_fields": lambda s: None, "items": lambda s: []})()
+        with mock.patch.object(agentd, "CONFIG", self.tmp / "missing.toml"), self.assertLogs(agentd.log):
+            self.d.tick()
+            self.d.tick()
+            self.assertEqual(len(calls), 1)
+            self.d.swept_at -= agentd.SWEEP_SECONDS
+            self.d.tick()
+        self.assertEqual(len(calls), 2)
+
+
+class Trim(Base):
+    def park(self, n, hours, phase="waiting"):
+        wt, _ = self.worktree(n, phase=phase)
+        self.d.put(f"o/r#{n}", parked_at=(agentd.utcnow() - timedelta(hours=hours)).isoformat())
+        return wt
+
+    def setUp(self):
+        super().setUp()
+        self.d.repos = {"O/R": {"path": str(self.src), "clean": "rm -rf target; echo x >> cleans"}}
+
+    def test_cleans_idle_parked_tasks_once(self):
+        idle, fresh = self.park(1, 25), self.park(2, 1, phase="review")
+        with self.assertLogs(agentd.log, "INFO"):
+            self.d.trim()
+            self.d.trim()
+        self.assertFalse((idle / "target").exists())
+        self.assertEqual((idle / "cleans").read_text(), "x\n")
+        self.assertTrue((fresh / "target").exists())
+        self.assertIsNotNone(self.d.get("o/r#1")["cleaned_at"])
+
+        self.d.put("o/r#1", phase="running")  # the next run allows another clean once it parks again
+        self.assertIsNone(self.d.get("o/r#1")["cleaned_at"])
+        self.d.put("o/r#1", phase="waiting")
+        self.d.trim()
+        self.assertEqual((idle / "cleans").read_text(), "x\n")  # parked just now
+        self.d.put("o/r#1", parked_at=(agentd.utcnow() - timedelta(hours=30)).isoformat())
+        with self.assertLogs(agentd.log, "INFO"):
+            self.d.trim()
+        self.assertEqual((idle / "cleans").read_text(), "x\nx\n")
+
+    def test_never_while_an_agent_runs(self):
+        wt = self.park(1, 25)
+        self.d.running = {"o/r#1": None}
+        self.d.trim()
+        self.assertTrue((wt / "target").exists())
+        self.assertIsNone(self.d.get("o/r#1")["cleaned_at"])
+        running = self.park(2, 25, phase="running")  # the phase alone keeps it out too
+        self.d.put("o/r#1", phase="running")
+        self.d.running = {}
+        self.d.trim()
+        self.assertTrue((wt / "target").exists())
+        self.assertTrue((running / "target").exists())
+
+    def test_hours_per_repo_and_no_clean_command(self):
+        self.d.cfg = {"idle_clean_hours": 100}
+        self.d.repos["O/R"]["idle_clean_hours"] = 2
+        wt = self.park(1, 3)
+        with self.assertLogs(agentd.log, "INFO"):
+            self.d.trim()
+        self.assertFalse((wt / "target").exists())
+        del self.d.repos["O/R"]["clean"]
+        other = self.park(2, 300)
+        self.d.trim()
+        self.assertTrue((other / "target").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

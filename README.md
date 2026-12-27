@@ -125,9 +125,26 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
 - **Issue closed.** The card moves to **Done** and the worktree is removed (on the next poll after the agent's turn, if one is running).
 - **PR merged.** The card moves to **Done** and the worktree is removed.
 - **PR closed without merging.** The card moves to **Needs input** with a comment. Reply with what to change (or move it to **Ready**) and the next `DONE:` opens a new PR.
-- **Card moved to Done by hand.** The open PR is merged first (see the Board table), then the same cleanup. The worktree is kept, with a warning in the log, if it has uncommitted changes.
+- **Card moved to Done by hand.** The open PR is merged first (see the Board table), then the same cleanup.
 
 Closing an issue or merging a PR is noticed on the next poll.
+
+### Worktree cleanup
+
+- **Removal.** Cleanup runs `git worktree remove --force`, so untracked and ignored files (the `setup` symlinks, build
+  output, scratch dirs, screenshots) go with the worktree. Changes to tracked files are saved first with
+  `git diff --binary HEAD` to `~/.local/state/agentd/leftovers/<repo>-<n>.patch` (the log names the file); apply one
+  with `git apply`. The local branch `agent/<n>-<slug>` is deleted too when the PR was merged or there was no PR. A
+  closed, unmerged PR keeps its branch.
+- **Sweep.** At startup and then about once an hour, the daemon goes through the directories in `worktree_root` and
+  removes those whose task is done, whose card is Done with a merged or closed PR, or that no task knows about
+  (orphans; only git worktrees, anything else is left alone with a warning). A removal that failed (a locked
+  worktree, say) is retried here and is logged as `cleaned up` only once the directory is gone. Worktrees of running,
+  waiting and in-review tasks are never touched, and nothing outside `worktree_root` is.
+- **Idle trim.** A repo with a `clean` command gets it run once in each worktree whose task has been parked in
+  **Needs input** or **In review** for `idle_clean_hours` with no agent in it, e.g.
+  `clean = "cargo clean --manifest-path server/Cargo.toml"`. It runs again only after the task's next agent turn
+  has parked it again. It must free build output only: the worktree stays in use.
 
 ### Status and notifications
 
@@ -365,6 +382,7 @@ Claude can't run `git fetch` (denied in `BASE_DISALLOWED`), so `fetch_base` is i
 | `codex_network` | `true` | yes | Network inside the Codex sandbox |
 | `codex_writable_roots` | `[]` | yes | Extra writable directories for Codex |
 | `worktree_root` | `~/agents/worktrees` | | One worktree per issue |
+| `idle_clean_hours` | 24 | yes | Parked this long, a worktree gets the repo's `clean` command (see [Worktree cleanup](#worktree-cleanup)) |
 | `notify_cmd` | `["notify-send", "agentd"]` | | Command run with `<task> <event>` appended; `[]` disables it |
 | `review_auto_resume` | `true` | | Resume In review cards on the codeword |
 | `review_codeword` | `AGENT GO` | | Case-sensitive, whole words |
@@ -378,7 +396,7 @@ Claude can't run `git fetch` (denied in `BASE_DISALLOWED`), so `fetch_base` is i
 | `notes_retention_days` | 7 | | See [Coordination](#config-keys) |
 | `[telegram]` `chat_id`, `token_file` | none; `~/.config/agentd/telegram-token` | | See [Setup](#setup) |
 
-Only in a repo table: `path` (a specific local clone), `base` (default: origin's HEAD branch), `setup` (shell command run once in each new worktree), `allowed_tools` and `disallowed_tools` (extra Claude tool rules; `git push`, `git fetch`, `systemctl` and `sudo` stay denied).
+Only in a repo table: `path` (a specific local clone), `base` (default: origin's HEAD branch), `setup` (shell command run once in each new worktree), `clean` (shell command that frees build output in an idle worktree, see [Worktree cleanup](#worktree-cleanup)), `allowed_tools` and `disallowed_tools` (extra Claude tool rules; `git push`, `git fetch`, `systemctl` and `sudo` stay denied).
 
 ## Requirements
 
@@ -471,6 +489,7 @@ agentd stores no credentials of its own, apart from the optional Telegram bot to
 | `$XDG_RUNTIME_DIR/agentd.sock` | The [coordination](#coordination) socket, mode 0600 (fallback `~/.local/state/agentd/agentd.sock`) |
 | `~/.local/state/agentd/mcp-<owner>-<repo>-<n>.json` | The Claude MCP config of a running turn, mode 0600, deleted when the turn ends |
 | `~/.local/state/agentd/codex-<owner>-<repo>-<n>.txt` | Codex's last message of a running turn |
+| `~/.local/state/agentd/leftovers/<repo>-<n>.patch` | Uncommitted tracked changes of a worktree removed at cleanup |
 | `~/.config/agentd/telegram-token` | Optional bot token, `chmod 600` |
 | `worktree_root` (default `~/agents/worktrees`) | One git worktree per issue |
 
@@ -481,7 +500,7 @@ Agents run unattended with `permission_mode` (default `auto`) and your local cre
 - Put only issues you wrote on the board. An issue body on a public repo written by someone else is an untrusted prompt.
 - Only comments by `owner` are passed to the agent as feedback. Comments by anyone else are ignored.
 - `git push`, `git fetch`, `systemctl` and `sudo` are always denied for Claude (Codex: see [Codex fallback](#codex-fallback)). Tighten things further per repo with `disallowed_tools`, or use `permission_mode = "acceptEdits"`.
-- The `setup` command from the config runs through `bash` in every new worktree.
+- The `setup` command from the config runs through `bash` in every new worktree, and `clean` in idle ones.
 
 ## Development
 
