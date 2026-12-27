@@ -243,7 +243,7 @@ class ShimTest(unittest.TestCase):
         self.assertEqual(out[1]["result"]["protocolVersion"], "2025-06-18")
         self.assertIn("tools", out[1]["result"]["capabilities"])
         self.assertEqual([t["name"] for t in out[2]["result"]["tools"]],
-                         ["fetch_base", "peers", "claim", "release", "note", "notes"])
+                         ["fetch_base", "peers", "claim", "release", "note", "notes", "estimate"])
         call = out[3]["result"]
         self.assertFalse(call["isError"], call)
         self.assertEqual(json.loads(call["content"][0]["text"]), {"ref": "origin/main", "commit": self.head})
