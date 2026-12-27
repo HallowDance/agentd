@@ -13,6 +13,7 @@ permission_mode = "auto"      # classifier-approved tool use; "acceptEdits" is s
 # codex_network = true            # network inside the Codex sandbox
 # codex_writable_roots = []       # extra writable dirs for Codex, e.g. ["~/.cargo"] to fetch new crates
 worktree_root = "~/agents/worktrees"
+# idle_clean_hours = 24          # a worktree parked this long gets its repo's `clean` command once (see README)
 notify_cmd = ["notify-send", "agentd"]   # [] disables desktop notifications
 # review_auto_resume = true      # a new owner comment with the codeword resumes an In review card
 # review_codeword = "AGENT GO"   # case-sensitive, whole words
@@ -42,5 +43,6 @@ path = "~/src/some-repo"
 path = "~/src/another-repo"
 setup = "ln -s ~/src/another-repo/.venv .venv"   # runs once in each new worktree
 # base = "main"                                  # default: origin's HEAD branch
+# clean = "cargo clean"                          # frees build output in worktrees idle for idle_clean_hours
 # Per-repo overrides: model, permission_mode, timeout_minutes, agents, codex_*,
 # allowed_tools = ["Bash(make test:*)"], disallowed_tools = ["Bash(rm:*)"]

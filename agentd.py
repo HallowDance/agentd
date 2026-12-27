@@ -43,6 +43,8 @@ from zoneinfo import ZoneInfo
 MARK = "🤖 **agentd**"
 CONFIG = Path(os.environ.get("AGENTD_CONFIG", "~/.config/agentd/config.toml")).expanduser()
 STATE_DIR = Path("~/.local/state/agentd").expanduser()
+LEFTOVERS = STATE_DIR / "leftovers"  # uncommitted diffs of worktrees removed at cleanup
+SWEEP_SECONDS = 3600  # how often the sweep looks for finished and orphaned worktrees
 STATUSES = ["Backlog", "Ready", "In progress", "Needs input", "In review", "Done"]
 PARKED = {"review": "In review", "waiting": "Needs input"}  # task phase -> card status
 
@@ -222,8 +224,9 @@ def open_db(path):
         key text primary key, repo text, number int, item_id text, title text,
         branch text, worktree text, base text, session text, pr int,
         phase text, since text)""")
-    # databases from before the Codex fallback / the Model field / the coordination channel
-    for col, kind in (("agent", "text"), ("model", "text"), ("files_at", "real"), ("done_at", "text")):
+    # databases from before the Codex fallback / the Model field / the coordination channel / the cleanup sweep
+    for col, kind in (("agent", "text"), ("model", "text"), ("files_at", "real"), ("done_at", "text"),
+                      ("parked_at", "text"), ("cleaned_at", "text"), ("cleanup_failed", "int")):
         try:
             db.execute(f"alter table tasks add column {col} {kind}")
         except sqlite3.OperationalError:
@@ -1088,6 +1091,7 @@ class Daemon:
         self.running = {}
         self.fb_seen = {}  # task key -> GitHub time of the newest feedback handed to its next run
         self.progress = {}  # task key -> Progress of its running job
+        self.swept_at = None  # time.monotonic() of the last sweep
         self.coord = Coord(lambda: self.cfg, self.db, self.lock)
         self.coord.board = self.board
         self.coord.serve(socket_path())
@@ -1099,6 +1103,11 @@ class Daemon:
             return self.db.execute("select * from tasks where key=?", (key,)).fetchone()
 
     def put(self, key, **kw):
+        # Parking starts the idle clock for `clean`; the next run allows another clean.
+        if kw.get("phase") in PARKED:
+            kw.setdefault("parked_at", utcnow().isoformat())
+        elif kw.get("phase") == "running":
+            kw.setdefault("cleaned_at", None)
         with self.lock:
             cols = ", ".join(kw)
             marks = ", ".join("?" * len(kw))
@@ -1154,6 +1163,7 @@ class Daemon:
             self.board.set_status(t["item_id"], "Needs input")
             self.put(t["key"], phase="waiting")
             self.notify(t["key"], "interrupted by a restart")
+        self.sweep()
 
     # --- github --------------------------------------------------------------
 
@@ -1286,6 +1296,9 @@ class Daemon:
             log.warning("re-reading the board's fields failed; keeping the previous ones: %s", e)
         items = self.board.items()
         cards = {self.key(it["content"]): it for it in items if (it.get("content") or {}).get("type") == "Issue"}
+        if self.swept_at is None or time.monotonic() - self.swept_at >= SWEEP_SECONDS:
+            self.sweep(cards)
+        self.trim()
         for key, it in cards.items():
             c = it["content"]
             repo = key.split("#")[0]
@@ -1411,9 +1424,13 @@ class Daemon:
 
     # --- repos -------------------------------------------------------------
 
+    def repo_table(self, repo):
+        """The repo's [repos] table, or {}."""
+        return next((v for k, v in self.repos.items() if k.lower() == repo.lower()), {})
+
     def repo_conf(self, repo):
         """The repo's [repos] table if it has one, else a local clone found or made on demand."""
-        rc = next((v for k, v in self.repos.items() if k.lower() == repo.lower()), None)
+        rc = self.repo_table(repo)
         if rc:
             return rc
         if self.clones is None or repo.lower() not in self.clones:
@@ -1799,17 +1816,138 @@ class Daemon:
         self.notify(t["key"], "needs input")
 
     def cleanup(self, t):
+        """The task is finished: remove its worktree (saving uncommitted tracked changes first), delete its local
+        branch when the PR merged or there was none, and mark it done. A worktree that can't be removed is flagged
+        `cleanup_failed`, and the sweep tries again."""
         self.coord.drop_claims(t["key"])
+        first = t["phase"] != "done"
         if not t["worktree"]:  # an Epic that never had an agent
             self.put(t["key"], phase="done", done_at=utcnow().isoformat())
             return
-        src = Path(self.repo_conf(t["repo"])["path"]).expanduser()
-        r = subprocess.run(["git", "worktree", "remove", t["worktree"]], cwd=src, capture_output=True, text=True)
-        if r.returncode and Path(t["worktree"]).exists():
-            log.warning("keeping %s: %s", t["worktree"], r.stderr.strip())
-        self.put(t["key"], phase="done", done_at=utcnow().isoformat())
-        log.info("cleaned up %s", t["key"])
-        self.notify(t["key"], "done")
+        wt = Path(t["worktree"])
+        src = self.git_dir(wt) or Path(self.repo_conf(t["repo"])["path"]).expanduser()
+        gone = self.remove_worktree(wt, src)
+        if first:
+            self.put(t["key"], phase="done", done_at=utcnow().isoformat())
+        self.put(t["key"], cleanup_failed=0 if gone else 1)
+        if gone:
+            if t["branch"] and self.branch_disposable(t):
+                r = subprocess.run(["git", "branch", "-D", t["branch"]], cwd=src, capture_output=True, text=True)
+                if r.returncode and "not found" not in r.stderr:
+                    log.warning("%s: keeping branch %s: %s", t["key"], t["branch"], r.stderr.strip())
+            log.info("cleaned up %s", t["key"])
+        if first:
+            self.notify(t["key"], "done")
+        return gone
+
+    def branch_disposable(self, t):
+        """True when the local branch can go: the PR merged, or there never was one."""
+        if not t["pr"]:
+            return True
+        try:
+            return self.pr_state(t) == "MERGED"
+        except (RuntimeError, ValueError, KeyError) as e:
+            log.warning("%s: keeping branch %s; PR state unknown: %s", t["key"], t["branch"], e)
+            return False
+
+    def pr_state(self, t):
+        return gh_json("pr", "view", str(t["pr"]), "-R", t["repo"], "--json", "state")["state"]
+
+    @staticmethod
+    def git_dir(wt):
+        """The git directory shared with the worktree's clone, or None when `wt` is not a git worktree."""
+        if not (wt / ".git").exists():
+            return None
+        r = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=wt,
+                           capture_output=True, text=True)
+        return Path(r.stdout.strip()) if not r.returncode else None
+
+    def remove_worktree(self, wt, src):
+        """Remove the worktree `wt` of the clone at `src` (a work tree or its git dir). Modified tracked files are
+        saved as a patch under LEFTOVERS first; untracked and ignored files (setup links, build output, scratch) are
+        dropped. True when the directory is gone."""
+        if wt.exists():
+            dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=wt,
+                                   capture_output=True, text=True)
+            if dirty.returncode or dirty.stdout.strip():
+                diff = subprocess.run(["git", "diff", "--binary", "HEAD"], cwd=wt, capture_output=True, text=True)
+                if dirty.returncode or diff.returncode:
+                    log.warning("keeping %s: can't save its changes: %s", wt, (dirty.stderr + diff.stderr).strip())
+                    return False
+                LEFTOVERS.mkdir(parents=True, exist_ok=True)
+                patch = LEFTOVERS / f"{wt.name}.patch"
+                if patch.exists():
+                    patch = LEFTOVERS / f"{wt.name}-{utcnow():%Y%m%d%H%M%S}.patch"
+                patch.write_text(diff.stdout)
+                log.warning("%s had uncommitted changes; saved them to %s", wt, patch)
+            r = subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=src, capture_output=True,
+                               text=True)
+            if r.returncode and wt.exists():
+                log.warning("could not remove %s: %s", wt, r.stderr.strip())
+                return False
+        subprocess.run(["git", "worktree", "prune"], cwd=src, capture_output=True)
+        return not wt.exists()
+
+    def sweep(self, cards=None):
+        """Remove the worktrees under worktree_root that nothing needs any more: their task is done (or its card is
+        Done and its PR closed), or no task has them at all. Worktrees of running, waiting and in-review tasks stay."""
+        self.swept_at = time.monotonic()
+        if not self.root.is_dir():
+            return
+        with self.lock:
+            rows = self.db.execute("select * from tasks where worktree is not null").fetchall()
+        by_path = {}
+        for t in rows:
+            by_path.setdefault(os.path.realpath(t["worktree"]), []).append(t)
+        # A starting job creates its worktree before it writes the path to its task.
+        busy = {f"{k.split('#')[0].split('/')[-1]}-{k.split('#')[1]}" for k in self.running}
+        for wt in sorted(self.root.iterdir()):
+            if wt.is_symlink() or not wt.is_dir() or wt.name in busy:
+                continue
+            tasks = by_path.get(os.path.realpath(wt), [])
+            try:
+                if not tasks:
+                    src = self.git_dir(wt)
+                    if not src:
+                        log.warning("sweep: %s is not a git worktree; leaving it alone", wt)
+                    elif self.remove_worktree(wt, src):
+                        log.info("removed orphan worktree %s", wt)
+                elif all(t["key"] not in self.running and self.finished(t, cards) for t in tasks):
+                    for t in tasks:
+                        self.cleanup(t)
+            except Exception:
+                log.exception("sweep: cleaning up %s failed", wt)
+
+    def finished(self, t, cards):
+        """True when the task's worktree can go: the task is done, or its card is Done and its PR is closed."""
+        if t["phase"] == "done":
+            return True
+        card = (cards or {}).get(t["key"])
+        return bool(card and card.get("status") == "Done" and t["pr"]
+                    and t["phase"] in PARKED and self.pr_state(t) in ("MERGED", "CLOSED"))
+
+    def trim(self):
+        """Run the repo's `clean` command once in each worktree parked longer than idle_clean_hours with no agent
+        in it, to free build output. It runs again only after the task's next agent run."""
+        with self.lock:
+            rows = self.db.execute("select * from tasks where phase in ('waiting', 'review') and cleaned_at is null "
+                                   "and worktree is not null").fetchall()
+        for t in rows:
+            rc = self.repo_table(t["repo"])
+            parked = t["parked_at"] or t["since"]
+            if not rc.get("clean") or t["key"] in self.running or not parked or not Path(t["worktree"]).is_dir():
+                continue
+            if utcnow() - parse_ts(parked) < timedelta(hours=self.opt(rc, "idle_clean_hours", 24)):
+                continue
+            log.info("%s: idle since %s; running clean in %s", t["key"], parked, t["worktree"])
+            try:
+                r = subprocess.run(["bash", "-c", rc["clean"]], cwd=t["worktree"], capture_output=True, text=True,
+                                   timeout=1800)
+                if r.returncode:
+                    log.warning("%s: clean failed: %s", t["key"], (r.stderr or r.stdout).strip()[-500:])
+            except subprocess.TimeoutExpired:
+                log.warning("%s: clean timed out", t["key"])
+            self.put(t["key"], cleaned_at=utcnow().isoformat())
 
     def run(self):
         self.recover()
