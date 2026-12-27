@@ -79,6 +79,8 @@ You are in a git worktree on branch {branch}. Nobody is watching the terminal.
 - Run the build and the fast checks the repo's docs name for development, and say what you ran. Skip slow
   end-to-end suites (smoke runs, test servers started only to test) unless the repo's docs ask for them per change.
 - Work you notice outside this issue's scope goes in a new issue (the `create_issue` tool), not in this branch.
+- Once you have read the code and planned the change, call the `estimate` tool with how many more steps you expect
+  to need, and again when the plan changes a lot. The owner sees the ETA it gives on the card.
 - When the change is visible (UI, rendering, maps, art, cutscenes), take screenshots the way the repo's docs
   describe, save them as PNG files in `{shots}/` at the worktree root (never commit them), and embed them in your
   DONE description as `![caption]({shots}/name.png)`. The daemon uploads them. Skip this for invisible changes.
@@ -207,6 +209,13 @@ TOOLS += [
                     "only notes about matching paths, plus notes about the whole repo.",
      "inputSchema": {"type": "object", "properties": {"since_id": {"type": "integer"}, "paths": _GLOBS},
                      "additionalProperties": False}},
+    {"name": "estimate",
+     "description": "Say how many more steps (model calls: each tool call or reply is one) you expect this task to "
+                    "need, checks and the final message included. Call it once you have a plan, and again when the "
+                    "plan changes a lot. The daemon turns it into the ETA on the card and returns that time.",
+     "inputSchema": {"type": "object", "properties": {
+         "remaining_steps": {"type": "integer", "minimum": 1, "maximum": 1000}},
+         "required": ["remaining_steps"], "additionalProperties": False}},
 ]
 CREATE_ISSUE = ("Create a GitHub issue for agentd and put it on the board in Backlog with its fields filled. Use this "
                 "instead of `gh issue create`. Pick every field deliberately: an agent works on the card with the "
@@ -246,6 +255,11 @@ def open_db(path):
         create index if not exists notes_key on notes(key, ts);
         create table if not exists task_files(key text, path text, primary key(key, path));
         create table if not exists runs(repo text, kind text, seconds real, ended text);""")
+    for col, kind in (("size", "text"), ("steps", "int"), ("agent", "text")):  # runs from before step-based ETAs
+        try:
+            db.execute(f"alter table runs add column {col} {kind}")
+        except sqlite3.OperationalError:
+            pass
     db.commit()
     return db
 
@@ -310,9 +324,11 @@ class Coord:
         self.file_locks = {}  # task key -> lock held while refreshing its changed files
         self.server = self.path = None
         self.board = None  # set by the daemon; create_issue needs it
+        self.on_estimate = None  # set by the daemon: (task key, steps left) -> the job's new ETA or None
         self.created = {}  # task key ("owner" without a token) -> times it created issues, for the rate limit
         self.methods = {"fetch_base": self.fetch_base, "peers": self.peers, "claim": self.claim,
-                        "release": self.release, "note": self.note, "notes": self.notes, "tools": self.tools,
+                        "release": self.release, "note": self.note, "notes": self.notes,
+                        "estimate": self.estimate, "tools": self.tools,
                         "create_issue": self.create_issue, "update_card": self.update_card}
 
     # --- tokens ---
@@ -549,6 +565,15 @@ class Coord:
                             "(select key from tasks where phase in ('done', 'epic'))")
             self.db.commit()
 
+    def estimate(self, task, params):
+        left = params.get("remaining_steps")
+        if isinstance(left, bool) or not isinstance(left, int) or not 1 <= left <= 1000:
+            raise ValueError("`remaining_steps` must be a whole number from 1 to 1000")
+        if not self.on_estimate:
+            raise ValueError("no running job to estimate")
+        eta = self.on_estimate(task["key"], left)
+        return {"eta": eta.astimezone().strftime("%H:%M %Z") if eta else None}
+
     # --- issues ---
 
     def tools(self, task, params):
@@ -729,15 +754,16 @@ class Progress:
     """One job's numbers so far (runtime, tokens, steps, cost), for the card's progress field.
 
     A job is every turn between picking the card up and parking it: a rebase turn and a fallback agent's turns count
-    too. `eta` is when a job like it usually ends, from the history of finished ones."""
+    too. `history` is how many seconds finished jobs like it took, and `rate` their seconds per step, for the ETA."""
 
-    def __init__(self, agent, eta=None):
-        self.agent, self.eta = agent, eta
+    def __init__(self, agent, history=(), rate=None):
+        self.agent, self.history, self.rate = agent, sorted(history), rate
         self.started = utcnow()
         self.lock = threading.Lock()
         self.tokens_in = self.tokens_out = self.steps = 0  # turns that finished
         self.cost = None
         self.live = {}  # message id -> usage, for the Claude turn running now
+        self.estimate = None  # (steps done, steps left) when the agent last called `estimate`
 
     def event(self, ev):
         """A `claude --output-format stream-json` or `codex exec --json` event."""
@@ -759,6 +785,28 @@ class Progress:
                 self.tokens_in += u.get("input_tokens") or 0
                 self.tokens_out += u.get("output_tokens") or 0
 
+    def estimated(self, left):
+        """The agent expects `left` more steps -> the new ETA."""
+        with self.lock:
+            steps = self.steps + len(self.live)
+            self.estimate = (steps, left)
+        return self.eta(utcnow(), steps)
+
+    def eta(self, now, steps):
+        """When the job should end, or None with nothing to go by. Once the agent estimated the steps left, they are
+        timed at this job's own pace (after 10 steps) or that of finished jobs. Otherwise, or when the agent ran past
+        its estimate, it is the median length of the finished jobs that took longer than this one has so far, or of
+        the longest one when none did (the ETA is then past)."""
+        elapsed = (now - self.started).total_seconds()
+        if self.estimate and (left := sum(self.estimate) - steps) > 0:
+            rate = elapsed / steps if steps >= 10 else self.rate or (elapsed / steps if steps >= 3 else None)
+            if rate:
+                return now + timedelta(seconds=left * rate)
+        if not self.history:
+            return None
+        return self.started + timedelta(seconds=statistics.median([s for s in self.history if s > elapsed] or
+                                                                  self.history[-1:]))
+
     def add(self, u):
         self.tokens_in += sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
                                                       "cache_read_input_tokens"))
@@ -777,9 +825,9 @@ class Progress:
         mins = int((now - self.started).total_seconds() // 60)
         took = f"{mins // 60}h{mins % 60:02d}m" if mins >= 60 else f"{mins}m"
         parts = [AGENT_NAMES.get(self.agent, self.agent), f"took {took}" if final else took]
-        if not final and self.eta:
-            at = self.eta.astimezone().strftime("%H:%M")
-            parts.append(f"ETA ~{at}" if self.eta > now else f"past ETA ~{at}")
+        if not final and (eta := self.eta(now, steps)):
+            at = eta.astimezone().strftime("%H:%M")
+            parts.append(f"ETA ~{at}" if eta > now else f"past ETA ~{at}")
         if t_in or t_out:
             parts.append(f"{human(t_in)} in / {human(t_out)} out")
         if steps:
@@ -943,6 +991,7 @@ class Board:
         nodes { id
           fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
           model: fieldValueByName(name: "Model") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+          size: fieldValueByName(name: "Size") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
           content { __typename ... on Issue { number title body state repository { nameWithOwner }
             subIssues(first: 50) { nodes { id number title state repository { nameWithOwner } } } } } } } } } }"""
 
@@ -960,6 +1009,7 @@ class Board:
                               "content": {"type": c.get("__typename"), "number": c.get("number"),
                                           "title": c.get("title"), "body": c.get("body"),
                                           "model": (n.get("model") or {}).get("name"), "state": c.get("state"),
+                                          "size": (n.get("size") or {}).get("name"),
                                           "repository": (c.get("repository") or {}).get("nameWithOwner", ""),
                                           "subs": [{"id": s["id"], "number": s["number"], "title": s["title"],
                                                     "open": s["state"] == "OPEN",
@@ -1208,6 +1258,7 @@ class Daemon:
         self.swept_at = None  # time.monotonic() of the last sweep
         self.coord = Coord(lambda: self.cfg, self.db, self.lock)
         self.coord.board = self.board
+        self.coord.on_estimate = self.estimated
         self.coord.serve(socket_path())
         self.hooks = PostMerge(self.coord.fetch, self.comment, self.notify)
 
@@ -1651,7 +1702,8 @@ class Daemon:
             seen = self.fb_seen.pop(key, None)
             self.put(key, since=max(parse_ts(started), seen).isoformat() if seen else started, model=(issue.get("model") or "").lower() or None)
             saved = self.get(key)["session"], self.get(key)["agent"]
-            prog = self.progress[key] = Progress(agent, self.eta(repo, kind))
+            size = issue.get("size")
+            prog = self.progress[key] = Progress(agent, self.history(repo, kind, size), self.step_rate(repo, agent))
             if self.board.progress_id:
                 reporter = threading.Thread(target=self.report, args=(item_id, prog, stop), daemon=True)
                 reporter.start()
@@ -1691,7 +1743,8 @@ class Daemon:
                 if result.startswith("DONE:") and not self.rebase(self.get(key)):
                     return self.park(self.get(key), f"My branch conflicts with `{self.get(key)['base']}` and I could "
                                      "not rebase it cleanly. Move the card to **Ready** and I'll try again.")
-            self.record(repo, kind, prog)
+            if result.startswith("DONE:"):  # questions and failures say nothing about how long the work takes
+                self.record(repo, kind, prog, size)
             self.handle(self.get(key), result)
         except Exception as e:
             log.exception("%s failed", key)
@@ -1727,22 +1780,46 @@ class Daemon:
             if stop.wait(self.cfg.get("progress_seconds", 60)):
                 return
 
-    def eta(self, repo, kind):
-        """When a `kind` job ("new" task or "resume") starting now usually ends: the median of the last 20 on the
-        repo, or on all repos while the repo has fewer than 3; None with fewer than 3 to go by."""
+    def history(self, repo, kind, size=None):
+        """How many seconds the last 20 finished `kind` jobs ("new" task or "resume") took: those of the card's
+        `size` on the repo, else all on the repo, else on all repos, whichever first has 3; [] when none has."""
+        tries = [("repo = ? and kind = ?", (repo, kind)), ("kind = ?", (kind,))]
+        if size:
+            tries.insert(0, ("repo = ? and kind = ? and size = ?", (repo, kind, size)))
         with self.lock:
-            for where, args in (("repo = ? and kind = ?", (repo, kind)), ("kind = ?", (kind,))):
+            for where, args in tries:
                 secs = [r[0] for r in self.db.execute(f"select seconds from runs where {where} order by rowid desc "
                                                       "limit 20", args)]
                 if len(secs) >= 3:
-                    return utcnow() + timedelta(seconds=statistics.median(secs))
+                    return secs
+        return []
+
+    def step_rate(self, repo, agent):
+        """The median seconds per step of `agent`'s last 20 finished jobs on the repo, or on all repos while the repo
+        has fewer than 3; None with fewer than 3 to go by."""
+        with self.lock:
+            for where, args in (("repo = ? and agent = ?", (repo, agent)), ("agent = ?", (agent,))):
+                rates = [r[0] / r[1] for r in self.db.execute(f"select seconds, steps from runs where {where} and "
+                                                              "steps > 0 order by rowid desc limit 20", args)]
+                if len(rates) >= 3:
+                    return statistics.median(rates)
         return None
 
-    def record(self, repo, kind, prog):
-        """Remember how long a job that reached a verdict took, for later ETAs."""
+    def estimated(self, key, left):
+        """The agent of `key`'s running job expects `left` more steps -> the job's new ETA."""
+        prog = self.progress.get(key)
+        if prog is None:
+            raise ValueError("no job is running for this task")
+        log.info("%s: the agent expects %d more steps", key, left)
+        return prog.estimated(left)
+
+    def record(self, repo, kind, prog, size=None):
+        """Remember how long a finished job took and in how many steps, for later ETAs."""
         with self.lock:
-            self.db.execute("insert into runs(repo, kind, seconds, ended) values(?, ?, ?, ?)",
-                            (repo, kind, (utcnow() - prog.started).total_seconds(), utcnow().isoformat()))
+            self.db.execute("insert into runs(repo, kind, seconds, ended, size, steps, agent) "
+                            "values(?, ?, ?, ?, ?, ?, ?)",
+                            (repo, kind, (utcnow() - prog.started).total_seconds(), utcnow().isoformat(), size,
+                             prog.steps, prog.agent))
             self.db.commit()
 
     @staticmethod

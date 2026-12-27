@@ -41,9 +41,12 @@ Claude · 12m · ETA ~14:20 · 1.2M in / 45k out · 23 steps
 ```
 
 Tokens in count cache reads and writes; steps are the agent's model calls (Claude) or completed items (Codex). Codex
-reports its tokens only when its turn ends. The ETA is the median length of the last 20 jobs of the same kind (new task
-or resumed one) on the repo, or on every repo while the repo has fewer than 3; it is left out until 3 jobs have
-finished. When the job ends the field keeps its totals, e.g. `Claude · took 23m · 1.9M in / 61k out · 41 steps · $1.84
+reports its tokens only when its turn ends. Once the agent has a plan it calls the `estimate` MCP tool with the steps it
+expects to need, and the ETA times those at the job's own pace (after 10 steps) or that of the agent's last 20 finished
+jobs on the repo. Before that, or when the agent runs past its estimate, the ETA comes from the last 20 finished jobs of
+the same kind (new task or resumed one) and the card's `Size`, falling back to all sizes on the repo, then every repo,
+until 3 have finished: the median length of those that took longer than this job so far. Only jobs that ended with a
+PR count, not ones that stopped with questions or failed; the ETA is left out until 3 have finished. When the job ends the field keeps its totals, e.g. `Claude · took 23m · 1.9M in / 61k out · 41 steps · $1.84
 · ended Dec 26 14:31` (the cost is what the API would charge). The board's fields are re-read on every poll, so a new
 field is picked up without a restart.
 
