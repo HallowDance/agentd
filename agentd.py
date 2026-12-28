@@ -64,7 +64,9 @@ SHOTS_DIR = ".agentd-shots"   # agent screenshots, uploaded by the daemon and li
 SHOTS_BRANCH = "agentd-shots"  # orphan branch in the task's repo that holds them; never merged
 SHOTS_RE = re.compile(r"\]\((" + re.escape(SHOTS_DIR) + r"/([\w.-]+\.(?:png|jpe?g|gif|webp)))\)")
 VERDICT_RE = re.compile(r"^[ \t]*(?:DONE|NEEDS_INPUT):", re.M)
-LIMIT_RE = re.compile(r"hit your [\w ]*limit|usage limit|limit reached|rate.?limit|quota", re.I)
+# Plan usage limits only ("hit your limit", "usage limit reached", Codex's "usage limit"). A bare "rate limit",
+# "quota" or "overloaded" is a transient API error (429/529) and fails the run like any other.
+LIMIT_RE = re.compile(r"hit your [\w ]*limit|usage limit", re.I)
 
 SYSTEM_PROMPT = """\
 You are an autonomous developer working on GitHub issue {repo}#{number}, unattended.
