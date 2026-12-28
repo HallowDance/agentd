@@ -112,7 +112,7 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
 ## How it works
 
 - Polls the board with `gh` every `poll_seconds`, up to `max_parallel` agents at once.
-- New task: creates the worktree `~/agents/worktrees/<repo>-<n>` on the branch `agent/<n>-<slug>` from `origin/<default branch>`, then runs `claude -p` headless with the issue as the prompt, sent on stdin.
+- New task: creates the worktree `~/agents/worktrees/<owner>-<repo>-<n>` on the branch `agent/<n>-<slug>` from `origin/<default branch>`, then runs `claude -p` headless with the issue as the prompt, sent on stdin.
 - The agent commits locally and ends with `DONE:` or `NEEDS_INPUT:`. On `DONE:` the daemon rebases the branch onto the latest base (one more agent turn if it conflicts), pushes, and opens (or updates) the PR with `Closes #n`. It then comments `Opened <url> for review.` plus the agent's summary on the issue and moves the card to **In review**. A reply on an existing PR goes on the PR as a comment, and on the issue with a link to it.
 - A task with no commits, no verdict, or a rebase it can't finish goes to **Needs input** with a comment saying why. A failed run (crash, timeout, error) does too, with the error in the comment; move the card to **Ready** to retry.
 - The agent's session ID is stored in `~/.local/state/agentd/agentd.db`, so feedback rounds resume the same conversation.
@@ -138,7 +138,7 @@ Closing an issue or merging a PR is noticed on the next poll.
 
 - **Removal.** Cleanup runs `git worktree remove --force`, so untracked and ignored files (the `setup` symlinks, build
   output, scratch dirs, screenshots) go with the worktree. Changes to tracked files are saved first with
-  `git diff --binary HEAD` to `~/.local/state/agentd/leftovers/<repo>-<n>.patch` (the log names the file); apply one
+  `git diff --binary HEAD` to `~/.local/state/agentd/leftovers/<owner>-<repo>-<n>.patch` (the log names the file); apply one
   with `git apply`. The local branch `agent/<n>-<slug>` is deleted too when the PR was merged or there was no PR. A
   closed, unmerged PR keeps its branch.
 - **Sweep.** At startup and then about once an hour, the daemon goes through the directories in `worktree_root` and
@@ -433,7 +433,7 @@ Claude can't run `git fetch` (denied in `BASE_DISALLOWED`), so `fetch_base` is i
 | `progress_seconds` | 60 | | How often a running card's progress is rewritten |
 | `[field_help]` | none | | Board field name -> guidance for `create_issue` (see [Creating issues](#creating-issues)) |
 | `search_roots` | `["~"]` | | Where to look for local clones (5 levels deep) |
-| `clone_root` | `~/agents/repos` | | Where repos with no local clone are cloned |
+| `clone_root` | `~/agents/repos` | | Where repos with no local clone are cloned, into `<owner>-<repo>` |
 | `fetch_coalesce_seconds` | 20 | | See [Coordination](#config-keys) |
 | `peers_ttl_seconds` | 30 | | See [Coordination](#config-keys) |
 | `notes_retention_days` | 7 | | See [Coordination](#config-keys) |
@@ -532,10 +532,10 @@ agentd stores no credentials of its own, apart from the optional Telegram bot to
 | `$XDG_RUNTIME_DIR/agentd.sock` | The [coordination](#coordination) socket, mode 0600 (fallback `~/.local/state/agentd/agentd.sock`) |
 | `~/.local/state/agentd/mcp-<owner>-<repo>-<n>.json` | The Claude MCP config of a running turn, mode 0600, deleted when the turn ends |
 | `~/.local/state/agentd/codex-<owner>-<repo>-<n>.txt` | Codex's last message of a running turn |
-| `~/.local/state/agentd/leftovers/<repo>-<n>.patch` | Uncommitted tracked changes of a worktree removed at cleanup |
+| `~/.local/state/agentd/leftovers/<owner>-<repo>-<n>.patch` | Uncommitted tracked changes of a worktree removed at cleanup |
 | `~/.local/state/agentd/post_merge/<owner>-<repo>.log` | Output of each [post-merge hook](#post-merge-hook) run |
 | `~/.config/agentd/telegram-token` | Optional bot token, `chmod 600` |
-| `worktree_root` (default `~/agents/worktrees`) | One git worktree per issue |
+| `worktree_root` (default `~/agents/worktrees`) | One git worktree per issue, named `<owner>-<repo>-<n>` (older ones are `<repo>-<n>`; a task keeps the path it was made with) |
 
 ## Safety
 
