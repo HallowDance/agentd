@@ -236,6 +236,9 @@ Set `agents = ["claude", "codex"]` to keep working when Claude runs out of usage
   has usage.
 - With every agent out of usage, the card goes back to **Ready** and starts on its own after the soonest reset.
   Feedback you posted is kept for that run.
+- Only plan usage limits count: "You've hit your limit", "usage limit reached" and Codex's "You've hit your usage
+  limit". Transient API errors such as `429 rate_limit_error`, "Overloaded" or a plain "quota" message are ordinary
+  failures: the card is parked with the error and you retry it.
 - The reset time comes from the agent's error text; if it can't be read, agentd waits `limit_cooldown_minutes` (60).
 
 Codex runs as `codex exec --json` in the `workspace-write` sandbox with approvals off. It can write only the worktree,
