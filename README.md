@@ -48,9 +48,10 @@ expects to need, and the ETA times those at the job's own pace (after 10 steps) 
 jobs on the repo. Before that, or when the agent runs past its estimate, the ETA comes from the last 20 finished jobs of
 the same kind (new task or resumed one) and the card's `Size`, falling back to all sizes on the repo, then every repo,
 until 3 have finished: the median length of those that took longer than this job so far. Only jobs that ended with a
-PR count, not ones that stopped with questions or failed; the ETA is left out until 3 have finished. When the job ends the field keeps its totals, e.g. `Claude · took 23m · 1.9M in / 61k out · 41 steps · $1.84
-· ended Dec 26 14:31` (the cost is what the API would charge). The board's fields are re-read on every poll, so a new
-field is picked up without a restart.
+PR count, not ones that stopped with questions or failed; the ETA is left out until 3 have finished. When the job ends
+the field keeps its totals, e.g. `Claude · took 23m · 1.9M in / 61k out · 41 steps · $1.84 · ended Dec 26 14:31` (the
+cost is what the API would charge). The board's fields are re-read on every poll, so a new field is picked up without
+a restart.
 
 ```sh
 gh project field-create <N> --owner <you> --name Progress --data-type TEXT
@@ -187,7 +188,7 @@ prompt; the step fails and you get the failure report.
 
 ### Status and notifications
 
-`agentd status` reads the database, so it works while the daemon runs or not. One line per task, tab-separated:
+`agentd status` reads only the database (no config needed), so it works while the daemon runs or not. One line per task, tab-separated:
 
 ```
 me/app#12	review	15	agent/12-fix-login	claude	opus	0 notes
@@ -208,7 +209,7 @@ claude out of usage until Dec 26 01:51 EET
 
 Indented `claims` lines list the task's live [claims](#claim--release). A last line per agent says when its usage limit lifts.
 
-Each time a task changes state, `notify_cmd` runs with `<task> <event>` appended (`notify-send agentd "me/app#12 ready for review"`; set `[]` to turn it off), and the [Telegram](#setup) message goes out if configured:
+Each time a task changes state, `notify_cmd` runs with `<task> <event>` appended (`notify-send agentd "me/app#12 ready for review"`; set `[]` to turn it off; a missing command is logged and skipped), and the [Telegram](#setup) message goes out if configured:
 
 | Emoji | Status | Event |
 |---|---|---|
@@ -369,6 +370,21 @@ Claims expire on their own. The daemon also drops a task's claims when its turn 
 
 Notes are pruned on every poll after `notes_retention_days`, or one day after their task went Done.
 
+#### `estimate`
+
+| Argument | |
+|---|---|
+| `remaining_steps` (required) | Whole number from 1 to 1000: model calls the agent still expects, checks and the final message included |
+
+The agent calls it once it has a plan, and again when the plan changes a lot. The daemon turns it into the card's ETA
+(see [Progress on cards](#progress-on-cards)) and returns that time, or `null` when there is nothing to time the steps
+by yet.
+
+```json
+> estimate {"remaining_steps": 25}
+{"eta": "14:20 EET"}
+```
+
 ### Config keys
 
 | Key | Default | Meaning |
@@ -395,12 +411,12 @@ All three are re-read on every poll. The socket path and the limits above (20 pe
     | AGENTD_TOKEN=x ~/.local/bin/agentd mcp
   ```
 
-  The first reply is `{"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "agentd", "version": "1"}}}`, the second lists the six tools, and the third returns `agentd: unknown or expired token` with `isError: true` when the daemon is up, or `agentd daemon unreachable at <path>: ...` when it is down. Set `AGENTD_SOCKET` to test another socket.
+  The first reply is `{"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "agentd", "version": "1"}}}`, the second lists the seven coordination tools, and the third returns `agentd: unknown or expired token` with `isError: true` when the daemon is up, or `agentd daemon unreachable at <path>: ...` when it is down. Set `AGENTD_SOCKET` to test another socket.
 - **Logs.** The daemon logs to stderr: `journalctl --user -u agentd -f` for the service. Failed tool calls appear as `<task>: <tool> failed: <error>`, and `agentd once` prints to the terminal.
 
 ### Safety
 
-Through the channel an agent can read the other tasks' key, title, branch, phase, claims and changed file names on its own repo, read and post notes, hold advisory claims, and make the daemon run `git fetch origin <its base branch>` in its own clone. It can't read file contents, reach another repo's tasks (the token carries the repo), run any other command, push, or change a card. The socket is mode 0600 and every call needs a live token.
+Through the channel an agent can read the other tasks' key, title, branch, phase, claims and changed file names on its own repo, read and post notes, hold advisory claims, set the ETA on its own card's progress field, file new issues in Backlog (`create_issue`, 20 an hour), and make the daemon run `git fetch origin <its base branch>` in its own clone. It can't read file contents, reach another repo's tasks (the token carries the repo), run any other command, push, or change a card's Status or other fields. The socket is mode 0600 and every call needs a live token.
 
 Notes and claim reasons come from agents, so treat them as untrusted input: an agent that reads a note is reading text another agent (or whatever that agent read) wrote.
 
@@ -414,12 +430,13 @@ Claude can't run `git fetch` (denied in `BASE_DISALLOWED`), so `fetch_base` is i
 |---|---|---|---|
 | `owner` | required | | GitHub login that owns the board; only this user's comments count |
 | `project` | required | | Board number from its URL |
-| `poll_seconds` | 120 | | Time between polls |
+| `poll_seconds` | 120 | | Time between polls (a change applies from the next poll) |
 | `max_parallel` | 2 | | Agents running at once |
 | `timeout_minutes` | 60 | yes | Kill a turn after this long |
 | `permission_mode` | `auto` | yes | Claude's permission mode; `acceptEdits` is stricter |
 | `model` | Claude's default | yes | `claude --model` (a card's `Model` field wins) |
 | `agents` | `["claude"]` | yes | Agents in order of preference (see [Codex fallback](#codex-fallback)) |
+| `merge_method` | `merge` | yes | How a card moved to Done merges its PR: `merge`, `squash` or `rebase` |
 | `limit_cooldown_minutes` | 60 | | Wait when an agent's reset time can't be read |
 | `codex_model` | from `~/.codex/config.toml` | yes | Codex's model |
 | `codex_network` | `true` | yes | Network inside the Codex sandbox |
@@ -439,7 +456,7 @@ Claude can't run `git fetch` (denied in `BASE_DISALLOWED`), so `fetch_base` is i
 | `notes_retention_days` | 7 | | See [Coordination](#config-keys) |
 | `[telegram]` `chat_id`, `token_file` | none; `~/.config/agentd/telegram-token` | | See [Setup](#setup) |
 
-Only in a repo table: `path` (a specific local clone), `base` (default: origin's HEAD branch), `setup` (shell command run once in each new worktree), `clean` (shell command that frees build output in an idle worktree, see [Worktree cleanup](#worktree-cleanup)), `post_merge` and `post_merge_timeout_minutes` (see [Post-merge hook](#post-merge-hook)), `allowed_tools` and `disallowed_tools` (extra Claude tool rules; `git push`, `git fetch`, `systemctl` and `sudo` stay denied).
+Only in a repo table: `path` (a specific local clone; without it the clone is found under `search_roots` as for repos with no table), `base` (default: origin's HEAD branch), `setup` (shell command run once in each new worktree), `clean` (shell command that frees build output in an idle worktree, see [Worktree cleanup](#worktree-cleanup)), `post_merge` and `post_merge_timeout_minutes` (see [Post-merge hook](#post-merge-hook)), `allowed_tools` and `disallowed_tools` (extra Claude tool rules; `git push`, `git fetch`, `systemctl` and `sudo` stay denied).
 
 ## Requirements
 
@@ -479,7 +496,7 @@ agentd stores no credentials of its own, apart from the optional Telegram bot to
    $EDITOR ~/.config/agentd/config.toml
    ```
 
-   Set `owner` to your GitHub login, `project` to the board number from its URL, Any repo with a card on the board works without config: agentd finds a local clone whose `origin` points at it under `search_roots` (default: your home directory, 5 levels deep), or clones it into `clone_root` (default `~/agents/repos`). Add a `[repos."owner/name"]` table only to pick a specific clone (`path`) or to set per-repo options. Set `AGENTD_CONFIG` to use a different config path. The config is re-read on every poll, so you don't need to restart after editing it.
+   Set `owner` to your GitHub login and `project` to the board number from its URL. Any repo with a card on the board works without config: agentd finds a local clone whose `origin` points at it under `search_roots` (default: your home directory, 5 levels deep), or clones it into `clone_root` (default `~/agents/repos`). Add a `[repos."owner/name"]` table only to pick a specific clone (`path`) or to set per-repo options. Set `AGENTD_CONFIG` to use a different config path. The config is re-read on every poll, so you don't need to restart after editing it.
 
 5. **Try one pass.**
 
@@ -500,7 +517,7 @@ agentd stores no credentials of its own, apart from the optional Telegram bot to
    The unit runs `~/.local/bin/agentd`. User services get a minimal `PATH`, so if `gh` or `claude` aren't in `/usr/bin` or `/usr/local/bin`, add a line such as `Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin` under `[Service]`. To keep the service running after you log out, run `loginctl enable-linger`.
 
 7. **Optional: get notifications on your phone (Telegram).** Every desktop notification (ready for review, needs
-   input, failed, done, waiting for usage, interrupted by a restart) can also go to a Telegram chat: the status in bold
+   input, failed, done, waiting for usage, interrupted by a restart, post-merge hook failed) can also go to a Telegram chat: the status in bold
    with an emoji, then the issue and PR as short links (see [Status and notifications](#status-and-notifications)).
 
    1. In Telegram, message [@BotFather](https://t.me/BotFather), send `/newbot` and follow the prompts. Save the token
@@ -528,7 +545,7 @@ agentd stores no credentials of its own, apart from the optional Telegram bot to
 | Path | Contents |
 |---|---|
 | `~/.config/agentd/config.toml` | Board, repos and limits (see `config.example.toml`) |
-| `~/.local/state/agentd/agentd.db` | SQLite. Tables: `tasks` (state, session IDs, PR, model), `limits` (usage-limit reset times), and for [coordination](#coordination) `claims`, `notes` and `task_files` (each task's changed files) |
+| `~/.local/state/agentd/agentd.db` | SQLite. Tables: `tasks` (state, session IDs, PR, model), `limits` (usage-limit reset times), `runs` (how long finished jobs took, in how many steps, for [ETAs](#progress-on-cards)), and for [coordination](#coordination) `claims`, `notes` and `task_files` (each task's changed files) |
 | `$XDG_RUNTIME_DIR/agentd.sock` | The [coordination](#coordination) socket, mode 0600 (fallback `~/.local/state/agentd/agentd.sock`) |
 | `~/.local/state/agentd/mcp-<owner>-<repo>-<n>.json` | The Claude MCP config of a running turn, mode 0600, deleted when the turn ends |
 | `~/.local/state/agentd/codex-<owner>-<repo>-<n>.txt` | Codex's last message of a running turn |

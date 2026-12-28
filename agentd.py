@@ -55,7 +55,6 @@ PARKED = {"review": "In review", "waiting": "Needs input"}  # task phase -> card
 # fetch_base tool, which serializes fetches per clone.
 BASE_DISALLOWED = ["Bash(git push:*)", "Bash(git fetch:*)", "Bash(systemctl:*)", "Bash(sudo:*)"]
 AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
-# Error text an agent prints when its plan's usage runs out (as opposed to a real failure).
 # Notification event -> (emoji, label) for the Telegram message's first line.
 EVENTS = {"ready for review": ("🟣", "In review"), "needs input": ("🟠", "Needs input"), "failed": ("🔴", "Failed"),
           "done": ("✅", "Done"), "waiting for usage": ("⏳", "Waiting for usage"),
@@ -1316,7 +1315,7 @@ class Daemon:
         return rc.get(name, self.cfg.get(name, default))
 
     def agents(self, repo):
-        return [a for a in self.opt(self.repo_conf(repo), "agents", ["claude"]) if a in AGENT_NAMES]
+        return [a for a in self.opt(self.repo_table(repo), "agents", ["claude"]) if a in AGENT_NAMES]
 
     def pick(self, repo, prefer=None):
         """The agent to run on `repo`: `prefer` if it has usage left, else the first one that has; None if none has."""
@@ -1395,7 +1394,10 @@ class Daemon:
         """Tell the owner that task `key` reached `event` (a key of EVENTS); `pr` is its PR number, if any."""
         cmd = self.cfg.get("notify_cmd", ["notify-send", "agentd"])
         if cmd:
-            subprocess.run([*cmd, f"{key} {event}"], capture_output=True)
+            try:
+                subprocess.run([*cmd, f"{key} {event}"], capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired) as e:  # e.g. no notify-send on a headless box
+                log.warning("notify_cmd failed: %s", e)
         tg = self.cfg.get("telegram")
         if tg:
             t = self.get(key)
@@ -1433,8 +1435,8 @@ class Daemon:
         since = parse_ts(t["since"])
         found = []
 
-        def add(login, ts, body, where):
-            if login == self.owner and MARK not in (body or "") and body and parse_ts(ts) > since:
+        def add(login, ts, body, where):  # GitHub logins are case-insensitive
+            if (login or "").lower() == self.owner.lower() and MARK not in (body or "") and body and parse_ts(ts) > since:
                 found.append((ts, f"[{where}]\n{body.strip()}"))
 
         repo, n = t["repo"], t["number"]
@@ -1482,51 +1484,58 @@ class Daemon:
             self.sweep(cards)
         self.trim()
         for key, it in cards.items():
-            c = it["content"]
-            repo = key.split("#")[0]
             if key in self.running or key in self.cleaning:  # a clean in its worktree: launch after it
                 continue
-            status, t = it.get("status"), self.get(key)
-            full = len(self.running) >= self.cfg.get("max_parallel", 2)
+            try:
+                self.card(key, it, cards)
+            except Exception:  # one card's GitHub hiccup must not hold up the rest of the board
+                log.exception("%s: handling the card failed", key)
 
-            if c["subs"]:
-                if status == "Ready" or (status == "In progress" and t and t["phase"] == "epic"):
-                    self.epic(key, repo, c, it, t, cards)
-                elif status == "Done" and t and t["phase"] != "done":
-                    self.cleanup(t)
-                continue
-            if t and t["phase"] not in ("done", "epic") and c.get("state") == "CLOSED" and status != "Done":
-                log.info("%s was closed; moving the card to Done", key)
-                if t["pr"] and self.pr_state(t) == "MERGED":  # its PR's "Closes #n" closed it
-                    self.merged(t)
-                self.board.set_status(it["id"], "Done")
-                self.cleanup(t)
-                continue
-            if status == "In review" and t and t["phase"] == "review" and t["pr"] and self.pr_closed(t, it["id"]):
-                continue
-            if status == "Ready" and not full:
-                if not self.pick(repo, self.session_agent(t)):
-                    continue  # every agent is out of usage: the card waits in Ready
-                fb = self.feedback(t) if t and t["session"] else None
-                self.launch(key, repo, c, it["id"], fb)
-            elif status == "Needs input" and t and t["session"] and not full:
-                fb = self.feedback(t)
-                if fb and self.pick(repo, self.session_agent(t)):
-                    self.launch(key, repo, c, it["id"], fb)
-            elif status == "In review" and t and t["phase"] == "review" and t["session"] and not full \
-                    and self.cfg.get("review_auto_resume", True):
-                fb = self.feedback(t, review=True)  # the codeword in a new comment: no need to move the card
-                if fb and self.pick(repo, self.session_agent(t)):
-                    self.launch(key, repo, c, it["id"], fb)
+    def card(self, key, it, cards):
+        """One poll's work on a card that has no job running."""
+        c = it["content"]
+        repo = key.split("#")[0]
+        status, t = it.get("status"), self.get(key)
+        full = len(self.running) >= self.cfg.get("max_parallel", 2)
+
+        if c["subs"]:
+            if status == "Ready" or (status == "In progress" and t and t["phase"] == "epic"):
+                self.epic(key, repo, c, it, t, cards)
             elif status == "Done" and t and t["phase"] != "done":
-                if t["pr"] and not self.merge(t, it["id"]):
-                    continue
                 self.cleanup(t)
-            elif status == "In progress" and t and t["phase"] in PARKED:
-                # Nothing is running, so something else moved the card (e.g. GitHub's
-                # "Pull request linked to issue" workflow). Put it back.
-                log.info("restoring %s to %s", key, PARKED[t["phase"]])
-                self.board.set_status(it["id"], PARKED[t["phase"]])
+            return
+        if t and t["phase"] not in ("done", "epic") and c.get("state") == "CLOSED" and status != "Done":
+            log.info("%s was closed; moving the card to Done", key)
+            if t["pr"] and self.pr_state(t) == "MERGED":  # its PR's "Closes #n" closed it
+                self.merged(t)
+            self.board.set_status(it["id"], "Done")
+            self.cleanup(t)
+            return
+        if status == "In review" and t and t["phase"] == "review" and t["pr"] and self.pr_closed(t, it["id"]):
+            return
+        if status == "Ready" and not full:
+            if not self.pick(repo, self.session_agent(t)):
+                return  # every agent is out of usage: the card waits in Ready
+            fb = self.feedback(t) if t and t["session"] else None
+            self.launch(key, repo, c, it["id"], fb)
+        elif status == "Needs input" and t and t["session"] and not full:
+            fb = self.feedback(t)
+            if fb and self.pick(repo, self.session_agent(t)):
+                self.launch(key, repo, c, it["id"], fb)
+        elif status == "In review" and t and t["phase"] == "review" and t["session"] and not full \
+                and self.cfg.get("review_auto_resume", True):
+            fb = self.feedback(t, review=True)  # the codeword in a new comment: no need to move the card
+            if fb and self.pick(repo, self.session_agent(t)):
+                self.launch(key, repo, c, it["id"], fb)
+        elif status == "Done" and t and t["phase"] != "done":
+            if t["pr"] and not self.merge(t, it["id"]):
+                return
+            self.cleanup(t)
+        elif status == "In progress" and t and t["phase"] in PARKED:
+            # Nothing is running, so something else moved the card (e.g. GitHub's
+            # "Pull request linked to issue" workflow). Put it back.
+            log.info("restoring %s to %s", key, PARKED[t["phase"]])
+            self.board.set_status(it["id"], PARKED[t["phase"]])
 
     def pr_closed(self, t, item_id):
         """Handle a PR that is no longer open: merged -> Done; closed unmerged -> Needs input, and the next DONE
@@ -1553,7 +1562,7 @@ class Daemon:
             if state == "MERGED":  # merged on GitHub before the card got here
                 self.merged(t)
             return True
-        method = self.repo_conf(repo).get("merge_method", self.cfg.get("merge_method", "merge"))
+        method = self.opt(self.repo_table(repo), "merge_method", "merge")
         for retry in (False, True):
             r = subprocess.run(["gh", "pr", "merge", str(pr), "-R", repo, f"--{method}", "--delete-branch"],
                                capture_output=True, text=True)
@@ -1625,9 +1634,9 @@ class Daemon:
         return next((v for k, v in self.repos.items() if k.lower() == repo.lower()), {})
 
     def repo_conf(self, repo):
-        """The repo's [repos] table if it has one, else a local clone found or made on demand."""
+        """The repo's [repos] table, with the `path` of a local clone found or made on demand when it names none."""
         rc = self.repo_table(repo)
-        if rc:
+        if rc.get("path"):
             return rc
         if self.clones is None or repo.lower() not in self.clones:
             self.clones = self.scan_clones()
@@ -1636,7 +1645,7 @@ class Daemon:
             log.info("no local clone of %s; cloning into %s", repo, dest)
             sh(["gh", "repo", "clone", repo, str(dest)])
             self.clones[repo.lower()] = str(dest)
-        return {"path": self.clones[repo.lower()]}
+        return {**rc, "path": self.clones[repo.lower()]}
 
     def scan_clones(self):
         """Map GitHub repos to local clones under search_roots (shallowest clone wins)."""
@@ -1756,7 +1765,14 @@ class Daemon:
             self.put(key, session=session, agent=agent)
             if result.startswith("DONE:") and not self.rebase(self.get(key)):
                 # One turn for the agent to resolve the conflicts itself.
-                result, session = self.run_agent(agent, self.get(key), REBASE.format(base=self.get(key)["base"]), session)
+                try:
+                    result, session = self.run_agent(agent, self.get(key), REBASE.format(base=self.get(key)["base"]),
+                                                     session)
+                except LimitHit as e:  # record it, or the next run would pick the same agent and fail again
+                    self.set_limit(agent, e.until)
+                    log.warning("%s: %s is out of usage until %s: %s", key, agent, e.until, e)
+                    return self.park(self.get(key), f"{AGENT_NAMES[agent]} ran out of usage while rebasing onto "
+                                     f"`{self.get(key)['base']}`. Move the card to **Ready** and I'll try again.")
                 self.put(key, session=session)
                 if result.startswith("DONE:") and not self.rebase(self.get(key)):
                     return self.park(self.get(key), f"My branch conflicts with `{self.get(key)['base']}` and I could "
@@ -1882,6 +1898,11 @@ class Daemon:
                 log.warning("%s: reading the changed files failed: %s", t["key"], e)
 
     @staticmethod
+    def system_prompt(t):
+        return SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"],
+                                    shots=SHOTS_DIR)
+
+    @staticmethod
     def mcp_server(token, path):
         """How an agent starts `agentd mcp`, as an MCP server config."""
         return {"command": sys.executable, "args": [os.path.realpath(__file__), "mcp"],
@@ -1896,12 +1917,12 @@ class Daemon:
         with os.fdopen(fd, "w") as f:
             json.dump({"mcpServers": {"agentd": self.mcp_server(token, self.coord.path)}}, f)
         args = ["claude", "-p", "--output-format", "stream-json", "--verbose",
-                "--permission-mode", rc.get("permission_mode", self.cfg.get("permission_mode", "auto")),
+                "--permission-mode", self.opt(rc, "permission_mode", "auto"),
                 "--settings", json.dumps(settings), "--mcp-config", str(mcp),
-                "--append-system-prompt", SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"], shots=SHOTS_DIR),
+                "--append-system-prompt", self.system_prompt(t),
                 "--disallowedTools", *BASE_DISALLOWED, *rc.get("disallowed_tools", []),
                 "--allowedTools", "mcp__agentd__*", *rc.get("allowed_tools", [])]
-        if model := t["model"] or rc.get("model", self.cfg.get("model")):  # the card's Model field wins
+        if model := t["model"] or self.opt(rc, "model"):  # the card's Model field wins
             args += ["--model", model]
         if session:
             args += ["--resume", session]
@@ -1910,7 +1931,7 @@ class Daemon:
             session = str(uuid.uuid4())
             self.put(t["key"], session=session, agent="claude")
             args += ["--session-id", session]
-        timeout = 60 * rc.get("timeout_minutes", self.cfg.get("timeout_minutes", 60))
+        timeout = 60 * self.opt(rc, "timeout_minutes", 60)
         try:
             r = stream(args, t["worktree"], timeout, on_event, input=prompt)  # stdin: no argv size cap, not in ps
         finally:
@@ -1960,7 +1981,7 @@ class Daemon:
             args = ["codex", "exec", "resume", *flags, session, "-"]
         else:
             args = ["codex", "exec", *flags, "-"]
-            prompt = SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"], shots=SHOTS_DIR) + "\n\n" + prompt
+            prompt = self.system_prompt(t) + "\n\n" + prompt
         last.unlink(missing_ok=True)
         timeout = 60 * self.opt(rc, "timeout_minutes", 60)
         r = stream(args, t["worktree"], timeout, on_event, input=prompt)
@@ -1969,6 +1990,8 @@ class Daemon:
             try:
                 ev = json.loads(line)
             except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
                 continue
             kind = ev.get("type")
             if kind == "thread.started":
@@ -2200,14 +2223,13 @@ class Daemon:
 
     def run(self):
         self.recover()
-        poll = self.cfg.get("poll_seconds", 120)
         while True:
             try:
                 self.tick()
             except Exception:
                 log.exception("tick failed")
             self.hooks.start()
-            time.sleep(poll)
+            time.sleep(self.cfg.get("poll_seconds", 120))  # the config tick() just re-read
 
 
 def tool_result(text, error=False):
@@ -2282,8 +2304,9 @@ def main():
     if a.cmd == "mcp":
         return mcp()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    cfg = tomllib.loads(CONFIG.read_text())
-    if a.cmd == "status":
+    if a.cmd == "status":  # needs only the database, not the config
+        if not (STATE_DIR / "agentd.db").exists():
+            raise SystemExit(f"no state yet: {STATE_DIR / 'agentd.db'} does not exist")
         db = sqlite3.connect(STATE_DIR / "agentd.db")
         cols = {r[1] for r in db.execute("pragma table_info(tasks)")}
         agent, model = ("agent" if "agent" in cols else "null"), ("model" if "model" in cols else "null")
@@ -2301,7 +2324,7 @@ def main():
                 if parse_ts(until) > utcnow():
                     print(f"{agent} out of usage until {Daemon.when(parse_ts(until))}")
         return
-    d = Daemon(cfg)
+    d = Daemon(tomllib.loads(CONFIG.read_text()))
     if a.cmd == "once":
         d.tick()
         for th in list(d.running.values()):

@@ -1,7 +1,6 @@
 """Tests for the progress shown on running cards: streamed agent output, token counts, ETAs.
 
 Run with `python3 -m unittest discover -s tests`."""
-import json
 import subprocess
 import sys
 import threading
