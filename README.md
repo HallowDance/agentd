@@ -115,6 +115,7 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
 - Polls the board with `gh` every `poll_seconds`, up to `max_parallel` agents at once.
 - New task: creates the worktree `~/agents/worktrees/<owner>-<repo>-<n>` on the branch `agent/<n>-<slug>` from `origin/<default branch>`, then runs `claude -p` headless with the issue as the prompt, sent on stdin.
 - The agent commits locally and ends with `DONE:` or `NEEDS_INPUT:`. On `DONE:` the daemon rebases the branch onto the latest base (one more agent turn if it conflicts), pushes, and opens (or updates) the PR with `Closes #n`. It then comments `Opened <url> for review.` plus the agent's summary on the issue and moves the card to **In review**. A reply on an existing PR goes on the PR as a comment, and on the issue with a link to it.
+- The verdict is read from the agent's final message. When Claude's last reply has none (a background command that ended after the agent's `DONE:` starts one more turn to report it), the newest reply that has one counts.
 - A task with no commits, no verdict, or a rebase it can't finish goes to **Needs input** with a comment saying why. A failed run (crash, timeout, error) does too, with the error in the comment; move the card to **Ready** to retry.
 - The agent's session ID is stored in `~/.local/state/agentd/agentd.db`, so feedback rounds resume the same conversation.
 - Only comments by `owner` count as feedback. Daemon comments carry the `🤖 **agentd**` marker and are skipped.
