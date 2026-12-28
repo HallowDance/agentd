@@ -2,6 +2,7 @@
 feedback and notifications.
 
 Run with `python3 -m unittest discover -s tests`."""
+import subprocess
 import sys
 import threading
 import unittest
@@ -69,6 +70,80 @@ class Feedback(unittest.TestCase):
             {"author": {"login": "someone"}, "createdAt": "2026-02-01T00:00:00Z", "body": "ignore me"}]}
         with mock.patch.object(agentd, "gh_json", return_value=comments):
             self.assertEqual(d.feedback(t), "[issue comment]\nplease fix")
+
+
+class OpenPr(unittest.TestCase):
+    """A task whose branch has an open PR keeps it through a failed merge, a closed issue and a fresh start."""
+
+    def setUp(self):
+        self.d = daemon()
+        self.d.board, self.d.coord, self.d.hooks = mock.Mock(), mock.Mock(), mock.Mock()
+        self.d.comment, self.d.notify, self.d.cleanup = mock.Mock(), mock.Mock(), mock.Mock()
+        self.d.put("o/r#1", repo="o/r", number=1, item_id="i", branch="agent/1-x", base="main", pr=7,
+                   worktree=None, phase="review")
+
+    def gh(self, *args, **kw):
+        """Every `gh` call; the PR is open and GitHub refuses to merge it."""
+        self.calls.append(args[0])
+        return subprocess.CompletedProcess(args[0], 1, "", "Pull Request has merge conflicts")
+
+    def test_failed_merge_on_a_closed_issue_keeps_the_task(self):
+        self.calls = []
+        card = {"id": "i", "status": "Done",
+                "content": {"number": 1, "state": "CLOSED", "subs": [], "title": "x"}}
+        with mock.patch.object(agentd, "gh_json", return_value={"state": "OPEN"}), \
+                mock.patch.object(agentd.subprocess, "run", side_effect=self.gh):
+            self.d.card("o/r#1", card, {})
+            # the next poll still sees the issue closed (as if the reopen hadn't landed yet), card In review
+            card["status"] = "In review"
+            self.d.card("o/r#1", card, {})
+        self.d.board.set_status.assert_called_with("i", "In review")
+        self.assertNotIn(mock.call("i", "Done"), self.d.board.set_status.call_args_list)
+        self.d.cleanup.assert_not_called()
+        self.assertIn(["gh", "issue", "reopen", "1", "-R", "o/r"], self.calls)
+        t = self.d.get("o/r#1")
+        self.assertEqual((t["pr"], t["phase"]), (7, "review"))
+
+    def test_closed_issue_with_a_merged_pr_is_cleaned_up(self):
+        card = {"id": "i", "status": "In review", "content": {"number": 1, "state": "CLOSED", "subs": []}}
+        with mock.patch.object(agentd, "gh_json", return_value={"state": "MERGED"}):
+            self.d.card("o/r#1", card, {})
+        self.d.board.set_status.assert_called_with("i", "Done")
+        self.d.cleanup.assert_called_once()
+
+    def test_prepare_keeps_the_open_pr(self):
+        self.d.cfg, self.d.root = {}, Path("/wt")
+        self.d.repo_conf = lambda r: {"path": "/src", "base": "main"}
+
+        def sh(args, **kw):
+            if args[:3] == ["gh", "pr", "list"]:
+                self.assertIn("agent/1-x", args)
+                return '[{"number": 7}]'
+            return "/x"
+
+        with mock.patch.object(agentd, "sh", side_effect=sh), mock.patch.object(agentd, "git_common_dir"), \
+                mock.patch.object(agentd.Path, "exists", return_value=True), \
+                mock.patch.object(agentd.Path, "read_text", return_value=f"/{agentd.SHOTS_DIR}/"):
+            t = self.d.prepare("o/r#1", "o/r", {"number": 1, "title": "x"}, "i")
+        self.assertEqual(t["pr"], 7)
+
+    def test_done_without_a_stored_pr_updates_the_open_one(self):
+        self.d.put("o/r#1", pr=None, worktree="/wt")
+        self.d.publish_shots = lambda t, text: text
+        cmds = []
+
+        def sh(args, **kw):
+            cmds.append(args)
+            if args[:3] == ["gh", "pr", "list"]:
+                return '[{"number": 7}]'
+            return "1" if args[:2] == ["git", "rev-list"] else "https://github.com/o/r/pull/7#c"
+
+        with mock.patch.object(agentd, "sh", side_effect=sh):
+            self.d.handle(self.d.get("o/r#1"), "DONE: fixed")
+        self.assertFalse([c for c in cmds if c[:3] == ["gh", "pr", "create"]])
+        self.assertTrue([c for c in cmds if c[:4] == ["gh", "pr", "comment", "7"]])
+        self.assertEqual(self.d.get("o/r#1")["pr"], 7)
+        self.assertEqual(self.d.get("o/r#1")["phase"], "review")
 
 
 class Notify(unittest.TestCase):
