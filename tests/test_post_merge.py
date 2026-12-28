@@ -4,7 +4,6 @@ Run with `python3 -m unittest discover -s tests`."""
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
