@@ -234,6 +234,11 @@ UPDATE_CARD = ("Set board fields (Model, Priority, Size, dates, ...) on an exist
                "An issue not on the board yet is added in Backlog. Status is never changed: the owner moves cards. "
                "Use it to fill in cards that are missing values.")
 OWNER_METHODS = {"tools", "create_issue", "update_card"}
+def worktree_name(repo, number):
+    """The worktree directory name for `owner/name#number`; unique per owner, unlike the old `name-number`."""
+    return f"{repo.replace('/', '-')}-{number}"
+
+
 LIVE = "phase not in ('done', 'epic') and worktree is not null"  # tasks that have (or had) an agent in a worktree
 
 
@@ -1627,7 +1632,7 @@ class Daemon:
         if self.clones is None or repo.lower() not in self.clones:
             self.clones = self.scan_clones()
         if repo.lower() not in self.clones:
-            dest = Path(self.cfg.get("clone_root", "~/agents/repos")).expanduser() / repo.split("/")[1]
+            dest = Path(self.cfg.get("clone_root", "~/agents/repos")).expanduser() / repo.replace("/", "-")
             log.info("no local clone of %s; cloning into %s", repo, dest)
             sh(["gh", "repo", "clone", repo, str(dest)])
             self.clones[repo.lower()] = str(dest)
@@ -1661,7 +1666,9 @@ class Daemon:
         self.coord.fetch(git_common_dir(src), base)
         slug = re.sub(r"[^a-z0-9]+", "-", issue["title"].lower()).strip("-")[:40]
         branch = f"agent/{issue['number']}-{slug}"
-        wt = self.root / f"{repo.split('/')[1]}-{issue['number']}"
+        old = self.get(key)
+        stored = Path(old["worktree"]) if old and old["worktree"] else None
+        wt = stored or self.root / worktree_name(repo, issue["number"])  # tasks keep the path they were made with
         if not wt.exists():
             sh(["git", "worktree", "add", "-B", branch, str(wt), f"origin/{base}"], cwd=src)
             if rc.get("setup"):
@@ -2121,7 +2128,10 @@ class Daemon:
         for t in rows:
             by_path.setdefault(os.path.realpath(t["worktree"]), []).append(t)
         # A starting job creates its worktree before it writes the path to its task.
-        busy = {f"{k.split('#')[0].split('/')[-1]}-{k.split('#')[1]}" for k in (*self.running, *cleaning)}
+        busy = set()
+        for k in (*self.running, *cleaning):
+            repo, n = k.split("#")
+            busy |= {worktree_name(repo, n), f"{repo.split('/')[-1]}-{n}"}  # new-style and old-style directory
         for wt in sorted(self.root.iterdir()):
             if wt.is_symlink() or not wt.is_dir() or wt.name in busy:
                 continue

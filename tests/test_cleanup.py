@@ -149,6 +149,39 @@ class Cleanup(Base):
         self.assertFalse(merged.exists())
         self.assertEqual(self.d.get("o/r#6")["phase"], "done")
 
+    def test_sweep_skips_running_new_style_worktree(self):
+        starting = self.d.root / "o-r-5"  # owner-qualified, made by a job that hasn't written its task yet
+        git("worktree", "add", "-q", "-b", "agent/5-x", str(starting), "main", cwd=self.src)
+        self.d.running = {"o/r#5": None}
+        self.d.sweep()
+        self.assertTrue(starting.exists())
+        self.d.running = {}
+        self.d.sweep()
+        self.assertFalse(starting.exists())
+
+    def test_prepare_names_worktrees_per_owner(self):
+        self.d.cfg, self.d.coord = {}, mock.Mock()
+        self.d.base = None
+        paths = []
+        for repo in ("a/app", "b/app"):
+            self.d.repo_conf = lambda r: {"path": str(self.src), "base": "main"}
+            with mock.patch.object(agentd, "sh") as sh, mock.patch.object(agentd, "git_common_dir"), \
+                    mock.patch.object(agentd.Path, "exists", return_value=True), \
+                    mock.patch.object(agentd.Path, "read_text", return_value=f"/{agentd.SHOTS_DIR}/"):
+                sh.return_value = "/x"
+                t = self.d.prepare(f"{repo}#5", repo, {"number": 5, "title": "t"}, "i")
+            paths.append(t["worktree"])
+        self.assertNotEqual(paths[0], paths[1])
+        self.assertEqual(Path(paths[0]).name, "a-app-5")
+        # a task that already has a worktree keeps its stored path
+        self.d.put("a/app#6", repo="a/app", number=6, worktree=str(self.d.root / "app-6"), phase="done")
+        with mock.patch.object(agentd, "sh") as sh, mock.patch.object(agentd, "git_common_dir"), \
+                mock.patch.object(agentd.Path, "exists", return_value=True), \
+                mock.patch.object(agentd.Path, "read_text", return_value=f"/{agentd.SHOTS_DIR}/"):
+            sh.return_value = "/x"
+            t = self.d.prepare("a/app#6", "a/app", {"number": 6, "title": "t"}, "i")
+        self.assertEqual(Path(t["worktree"]).name, "app-6")
+
     def test_sweep_removes_orphans_only_under_the_root(self):
         orphan = self.d.root / "r-7"
         git("worktree", "add", "-q", "-b", "agent/7-x", str(orphan), "main", cwd=self.src)
