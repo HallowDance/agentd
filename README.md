@@ -1,5 +1,7 @@
 # agentd
 
+[![tests](https://github.com/HallowDance/agentd/actions/workflows/tests.yml/badge.svg)](https://github.com/HallowDance/agentd/actions/workflows/tests.yml)
+
 Assign GitHub issues to Claude Code (or Codex) agents from a GitHub Projects board, like assigning work to developers.
 
 You write an issue and drag its card to **Ready**. A local daemon picks it up, works in a git worktree, asks questions on the issue when it needs to, and opens a PR for review.
@@ -545,5 +547,7 @@ Agents run unattended with `permission_mode` (default `auto`) and your local cre
 ```sh
 python3 -m unittest discover -s tests
 ```
+
+CI runs the same command on Python 3.11, 3.12 and 3.13 for every push to `master` and every pull request (`.github/workflows/tests.yml`).
 
 Built with Claude Code. Released under the [MIT License](LICENSE).
