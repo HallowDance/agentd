@@ -1507,8 +1507,16 @@ class Daemon:
                 self.cleanup(t)
             return
         if t and t["phase"] not in ("done", "epic") and c.get("state") == "CLOSED" and status != "Done":
+            state = self.pr_state(t) if t["pr"] else None
+            if state == "OPEN":  # e.g. the merge from Done failed after the project's workflow closed the issue
+                log.info("%s was closed but PR #%s is still open; reopening it", key, t["pr"])
+                self.reopen(t)
+                self.board.set_status(it["id"], "In review")
+                self.comment(repo, c["number"], f"I reopened this issue because PR #{t['pr']} is still open and "
+                             "unmerged. Move the card to **Done** to merge it, or close the PR to drop it.")
+                return
             log.info("%s was closed; moving the card to Done", key)
-            if t["pr"] and self.pr_state(t) == "MERGED":  # its PR's "Closes #n" closed it
+            if state == "MERGED":  # its PR's "Closes #n" closed it
                 self.merged(t)
             self.board.set_status(it["id"], "Done")
             self.cleanup(t)
@@ -1530,7 +1538,7 @@ class Daemon:
             if fb and self.pick(repo, self.session_agent(t)):
                 self.launch(key, repo, c, it["id"], fb)
         elif status == "Done" and t and t["phase"] != "done":
-            if t["pr"] and not self.merge(t, it["id"]):
+            if t["pr"] and not self.merge(t, it["id"], closed=c.get("state") == "CLOSED"):
                 return
             self.cleanup(t)
         elif status == "In progress" and t and t["phase"] in PARKED:
@@ -1555,9 +1563,10 @@ class Daemon:
                          "to **Ready**, and I'll open a new PR.")
         return state != "OPEN"
 
-    def merge(self, t, item_id):
+    def merge(self, t, item_id, closed=False):
         """The owner moved the card to Done: merge its open PR (rebasing once if GitHub refuses). True when the PR
-        is no longer open; False puts the card back In review with the reason on the issue."""
+        is no longer open; False puts the card back In review with the reason on the issue, and reopens the issue
+        when it is `closed` (a project workflow closes issues that reach Done)."""
         repo, pr = t["repo"], t["pr"]
         state = self.pr_state(t)
         if state != "OPEN":
@@ -1578,11 +1587,28 @@ class Daemon:
             sh(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
                 "push", "--force-with-lease", "origin", t["branch"]], cwd=t["worktree"])
         log.warning("%s: could not merge PR #%s: %s", t["key"], pr, err)
+        if closed:
+            self.reopen(t)
         self.comment(repo, t["number"], f"I couldn't merge PR #{pr}:\n\n```\n{err}\n```\n\nThe card is back in "
                      "**In review**. Fix it on the PR, or move the card to **Ready** with a comment and I'll sort it out.")
         self.board.set_status(item_id, "In review")
         self.notify(t["key"], "failed", pr)
         return False
+
+    def reopen(self, t):
+        """Reopen task `t`'s issue; a failure is only logged."""
+        r = subprocess.run(["gh", "issue", "reopen", str(t["number"]), "-R", t["repo"]], capture_output=True, text=True)
+        if r.returncode:
+            log.warning("%s: could not reopen the issue: %s", t["key"], (r.stderr or r.stdout).strip()[-500:])
+
+    def open_pr(self, repo, branch):
+        """The number of the open PR from `branch`, or None (also when GitHub can't be asked)."""
+        try:
+            prs = gh_json("pr", "list", "-R", repo, "--head", branch, "--state", "open", "--json", "number")
+        except (RuntimeError, ValueError, KeyError) as e:
+            log.warning("%s: looking up an open PR for %s failed: %s", repo, branch, e)
+            return None
+        return prs[0]["number"] if prs else None
 
     def merged(self, t):
         """Task `t`'s PR merged: queue its repo's post_merge hook, if it has one (it starts after the poll)."""
@@ -1690,8 +1716,10 @@ class Daemon:
             exclude.parent.mkdir(parents=True, exist_ok=True)
             with exclude.open("a") as f:
                 f.write(f"\n/{SHOTS_DIR}/\n")
+        # A fresh start (e.g. after a failed merge closed the task) keeps the branch's open PR.
+        pr = self.open_pr(repo, branch)
         self.put(key, repo=repo, number=issue["number"], item_id=item_id, title=issue["title"],
-                 branch=branch, worktree=str(wt), base=base, session=None, pr=None,
+                 branch=branch, worktree=str(wt), base=base, session=None, pr=pr,
                  phase="running", since=utcnow().isoformat())
         return self.get(key)
 
@@ -2054,6 +2082,9 @@ class Daemon:
             sh(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
                 "push", "-u", "--force-with-lease", "origin", t["branch"]], cwd=t["worktree"])
             summary = self.publish_shots(t, summary)
+            if not t["pr"] and (pr := self.open_pr(repo, t["branch"])):  # a PR the task lost track of
+                self.put(key, pr=pr)
+                t = self.get(key)
             if t["pr"]:
                 url = sh(["gh", "pr", "comment", str(t["pr"]), "-R", repo, "--body", f"{MARK}\n\n{summary}"]).strip()
                 # On the issue too, so the board's side panel shows the round (screenshots included).

@@ -17,7 +17,7 @@ One user-level GitHub Project holds cards from any repo. Its `Status` field must
 | In progress | An agent is running (set by the daemon) |
 | Needs input | The agent asked questions on the issue. Reply there and it resumes on its own |
 | In review | PR open; the issue gets a comment with the link and the agent's summary (screenshots included), so the board's side panel shows it. Comment on the issue or PR, then write `AGENT GO` (or move the card to Ready) to iterate |
-| Done | Move the card here to merge: the daemon merges the open PR (`merge_method`, default `merge`; one rebase and retry if GitHub refuses), deletes the branch and removes the worktree. If the merge still fails, the card goes back to In review with the error on the issue. Closing the issue or merging the PR yourself moves the card here too |
+| Done | Move the card here to merge: the daemon merges the open PR (`merge_method`, default `merge`; one rebase and retry if GitHub refuses), deletes the branch and removes the worktree. If the merge still fails, the card goes back to In review with the error on the issue, and the issue is reopened if a project workflow closed it. Closing the issue or merging the PR yourself moves the card here too |
 
 ### Model per card
 
@@ -129,7 +129,7 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
 ### Restarts and closed cards
 
 - **Daemon restart.** A Claude task that was running resumes its session: its card goes back to **Ready** with a comment, and the next poll continues it (the agent is told to check `git status` and `git log`). Claude's session ID is saved before the run starts, so this also covers a timeout. Codex reports its ID only at the end, so an interrupted Codex task is parked in **Needs input**; move it to **Ready** to start it again. A restart also revokes every [token](#coordination) and drops every claim.
-- **Issue closed.** The card moves to **Done** and the worktree is removed (on the next poll after the agent's turn, if one is running).
+- **Issue closed.** The card moves to **Done** and the worktree is removed (on the next poll after the agent's turn, if one is running). If the task's PR is still open, the daemon reopens the issue instead, keeps the card in **In review** and comments why.
 - **PR merged.** The card moves to **Done** and the worktree is removed.
 - **PR closed without merging.** The card moves to **Needs input** with a comment. Reply with what to change (or move it to **Ready**) and the next `DONE:` opens a new PR.
 - **Card moved to Done by hand.** The open PR is merged first (see the Board table), then the same cleanup.
