@@ -182,6 +182,54 @@ class Cleanup(Base):
             t = self.d.prepare("a/app#6", "a/app", {"number": 6, "title": "t"}, "i")
         self.assertEqual(Path(t["worktree"]).name, "app-6")
 
+    def relaunch_setup(self):
+        """`src` cloned from a bare origin that has the task's branch with one commit, cleaned up locally."""
+        origin = self.tmp / "origin.git"
+        git("clone", "-q", "--bare", str(self.src), str(origin), cwd=self.tmp)
+        git("remote", "add", "origin", str(origin), cwd=self.src)
+        git("fetch", "-q", "origin", cwd=self.src)
+        wt, branch = self.worktree(5, pr=9)
+        (wt / "b.txt").write_text("work\n")
+        git("add", "b.txt", cwd=wt)
+        git("commit", "-qm", "work", cwd=wt)
+        git("push", "-q", "-u", "origin", branch, cwd=wt)
+        work = git("rev-parse", "HEAD", cwd=wt).strip()
+        self.d.pr_state = lambda t: "CLOSED"
+        self.d.cleanup(self.d.get("o/r#5"))  # the PR wasn't merged: the local branch stays
+        git("branch", "-D", branch, cwd=self.src)
+        self.d.cfg, self.d.coord = {}, mock.Mock()
+        self.d.repo_conf = lambda r: {"path": str(self.src), "base": "main"}
+        return origin, branch, work
+
+    def relaunch(self):
+        t = self.d.prepare("o/r#5", "o/r", {"number": 5, "title": "x"}, "i")
+        return git("rev-parse", "HEAD", cwd=t["worktree"]).strip()
+
+    def test_relaunch_starts_from_the_remote_branch(self):
+        _, branch, work = self.relaunch_setup()
+        self.d.pr_state = lambda t: "OPEN"
+        self.assertEqual(self.relaunch(), work)
+        # the push's lease would refuse to replace the PR's commits if the new run rewrote them
+        t = self.d.get("o/r#5")
+        (Path(t["worktree"]) / "c.txt").write_text("more\n")
+        git("add", "c.txt", cwd=t["worktree"])
+        git("commit", "-qm", "more", cwd=t["worktree"])
+        git("push", "-q", "--force-with-lease", "origin", branch, cwd=t["worktree"])
+        self.assertIn(work, git("rev-list", f"origin/{branch}", cwd=self.src))
+
+    def test_relaunch_after_a_merge_starts_from_the_base(self):
+        _, _, work = self.relaunch_setup()
+        self.d.pr_state = lambda t: "MERGED"
+        self.assertEqual(self.relaunch(), git("rev-parse", "main", cwd=self.src).strip())
+
+    def test_relaunch_without_a_remote_branch_drops_the_stale_ref(self):
+        origin, branch, _ = self.relaunch_setup()
+        git("branch", "-D", branch, cwd=origin)  # deleted on GitHub
+        self.d.pr_state = lambda t: self.fail("no branch, no PR to ask about")
+        self.assertEqual(self.relaunch(), git("rev-parse", "main", cwd=self.src).strip())
+        r = subprocess.run(["git", "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}"], cwd=self.src)
+        self.assertNotEqual(r.returncode, 0)
+
     def test_sweep_removes_orphans_only_under_the_root(self):
         orphan = self.d.root / "r-7"
         git("worktree", "add", "-q", "-b", "agent/7-x", str(orphan), "main", cwd=self.src)

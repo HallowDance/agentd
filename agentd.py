@@ -1707,7 +1707,8 @@ class Daemon:
         stored = Path(old["worktree"]) if old and old["worktree"] else None
         wt = stored or self.root / worktree_name(repo, issue["number"])  # tasks keep the path they were made with
         if not wt.exists():
-            sh(["git", "worktree", "add", "-B", branch, str(wt), f"origin/{base}"], cwd=src)
+            start = f"origin/{branch}" if self.fetch_branch(src, branch, old) else f"origin/{base}"
+            sh(["git", "worktree", "add", "-B", branch, str(wt), start], cwd=src)
             if rc.get("setup"):
                 sh(["bash", "-c", rc["setup"]], cwd=wt)
         exclude = Path(sh(["git", "rev-parse", "--git-common-dir"], cwd=wt).strip())
@@ -1722,6 +1723,30 @@ class Daemon:
                  branch=branch, worktree=str(wt), base=base, session=None, pr=pr,
                  phase="running", since=utcnow().isoformat())
         return self.get(key)
+
+    def fetch_branch(self, src, branch, old):
+        """Fetch the task's branch from origin and say whether a recreated worktree should start from it.
+
+        A relaunch that started from the base would push over the commits already on the branch (and its PR): the
+        push's lease checks against the clone's old `origin/<branch>`, which still matches. A branch whose PR was
+        merged starts from the base instead. When origin has no such branch, a stale tracking ref is dropped so the
+        push's lease expects none."""
+        ref = f"refs/remotes/origin/{branch}"
+        r = subprocess.run(["git", "ls-remote", "--exit-code", "--heads", "origin", f"refs/heads/{branch}"],
+                           cwd=src, capture_output=True, text=True)
+        if r.returncode == 2:
+            sh(["git", "update-ref", "-d", ref], cwd=src)
+            return False
+        if r.returncode:
+            raise RuntimeError(f"git ls-remote failed: {r.stderr.strip()[-1500:]}")
+        if old and old["pr"]:
+            try:
+                if self.pr_state(old) == "MERGED":
+                    return False
+            except RuntimeError as e:  # keeping the commits is the safe side
+                log.warning("%s: could not check PR #%s: %s", old["key"], old["pr"], e)
+        sh(["git", "fetch", "origin", f"+refs/heads/{branch}:{ref}"], cwd=src)
+        return True
 
     def job(self, key, repo, issue, item_id, feedback):
         started = utcnow().isoformat()
