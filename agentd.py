@@ -88,6 +88,8 @@ You are in a git worktree on branch {branch}. Nobody is watching the terminal.
   describe, save them as PNG files in `{shots}/` at the worktree root (never commit them), and embed them in your
   DONE description as `![caption]({shots}/name.png)`. The daemon uploads them. Skip this for invisible changes.
 
+Stop any background commands you started (test servers, watchers) before your final message.
+
 Your FINAL message must start with exactly one of:
 DONE: <PR description in markdown: what changed, how you verified it, what the reviewer should check>
 NEEDS_INPUT: <numbered questions for the owner>
@@ -1936,14 +1938,21 @@ class Daemon:
             r = stream(args, t["worktree"], timeout, on_event, input=prompt)  # stdin: no argv size cap, not in ps
         finally:
             mcp.unlink(missing_ok=True)
-        out = None
+        out, said = None, None  # the run's last result, and the newest assistant text with a verdict
         for line in r.stdout.splitlines():
             try:
                 ev = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(ev, dict) and ev.get("type") == "result":
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("type") == "result":
                 out = ev
+            elif ev.get("type") == "assistant":
+                for block in (ev.get("message") or {}).get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "text" and VERDICT_RE.search(
+                            block.get("text") or ""):
+                        said = block["text"]
         if out is None:
             msg = (r.stderr or r.stdout).strip()
             self.check_limit(msg)
@@ -1951,7 +1960,13 @@ class Daemon:
         if out.get("is_error"):
             self.check_limit(str(out.get("result")))
             raise RuntimeError(f"claude error: {str(out.get('result'))[-1500:]}")
-        return (out.get("result") or "").strip(), out["session_id"]
+        result = (out.get("result") or "").strip()
+        if said and not VERDICT_RE.search(result):
+            # A background command that ended after the verdict starts one more turn (a task notification), whose
+            # reply ("that needs no action") becomes the result. The verdict before it is the agent's answer.
+            log.info("%s: no verdict in the last reply; using the verdict before it", t["key"])
+            result = said.strip()
+        return result, out["session_id"]
 
     def check_limit(self, msg):
         if LIMIT_RE.search(msg):
