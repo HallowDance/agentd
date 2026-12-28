@@ -149,7 +149,10 @@ Closing an issue or merging a PR is noticed on the next poll.
 - **Idle trim.** A repo with a `clean` command gets it run once in each worktree whose task has been parked in
   **Needs input** or **In review** for `idle_clean_hours` with no agent in it, e.g.
   `clean = "cargo clean --manifest-path server/Cargo.toml"`. It runs again only after the task's next agent turn
-  has parked it again. It must free build output only: the worktree stays in use.
+  has parked it again. It must free build output only: the worktree stays in use. It runs in the background, so a
+  slow clean doesn't hold up the poll, in its own process group, which is killed after 30 minutes. While it runs,
+  the daemon leaves that card alone: a launch (a Ready move, a reply, the review codeword) waits for the first poll
+  after the clean ends, and the worktree is not removed until then either.
 
 ### Post-merge hook
 

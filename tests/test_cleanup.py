@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -41,7 +42,7 @@ class Base(unittest.TestCase):
         d = agentd.Daemon.__new__(agentd.Daemon)  # just enough of a daemon for cleanup(), sweep() and trim()
         d.db, d.lock = agentd.open_db(":memory:"), threading.Lock()
         self.addCleanup(d.db.close)
-        d.cfg, d.repos, d.running = {}, {}, {}
+        d.cfg, d.repos, d.running, d.cleaning = {}, {}, {}, {}
         d.root = self.tmp / "worktrees"
         d.root.mkdir()
         d.coord = type("C", (), {"drop_claims": lambda *a: None})()
@@ -192,11 +193,22 @@ class Trim(Base):
         super().setUp()
         self.d.repos = {"O/R": {"path": str(self.src), "clean": "rm -rf target; echo x >> cleans"}}
 
+    def trim(self):
+        """trim(), then wait for the cleans it started."""
+        self.d.trim()
+        self.wait()
+
+    def wait(self, timeout=20):
+        end = time.monotonic() + timeout
+        while self.d.cleaning:
+            self.assertLess(time.monotonic(), end, "clean still running")
+            time.sleep(0.02)
+
     def test_cleans_idle_parked_tasks_once(self):
         idle, fresh = self.park(1, 25), self.park(2, 1, phase="review")
         with self.assertLogs(agentd.log, "INFO"):
-            self.d.trim()
-            self.d.trim()
+            self.trim()
+            self.trim()
         self.assertFalse((idle / "target").exists())
         self.assertEqual((idle / "cleans").read_text(), "x\n")
         self.assertTrue((fresh / "target").exists())
@@ -205,23 +217,23 @@ class Trim(Base):
         self.d.put("o/r#1", phase="running")  # the next run allows another clean once it parks again
         self.assertIsNone(self.d.get("o/r#1")["cleaned_at"])
         self.d.put("o/r#1", phase="waiting")
-        self.d.trim()
+        self.trim()
         self.assertEqual((idle / "cleans").read_text(), "x\n")  # parked just now
         self.d.put("o/r#1", parked_at=(agentd.utcnow() - timedelta(hours=30)).isoformat())
         with self.assertLogs(agentd.log, "INFO"):
-            self.d.trim()
+            self.trim()
         self.assertEqual((idle / "cleans").read_text(), "x\nx\n")
 
     def test_never_while_an_agent_runs(self):
         wt = self.park(1, 25)
         self.d.running = {"o/r#1": None}
-        self.d.trim()
+        self.trim()
         self.assertTrue((wt / "target").exists())
         self.assertIsNone(self.d.get("o/r#1")["cleaned_at"])
         running = self.park(2, 25, phase="running")  # the phase alone keeps it out too
         self.d.put("o/r#1", phase="running")
         self.d.running = {}
-        self.d.trim()
+        self.trim()
         self.assertTrue((wt / "target").exists())
         self.assertTrue((running / "target").exists())
 
@@ -230,12 +242,72 @@ class Trim(Base):
         self.d.repos["O/R"]["idle_clean_hours"] = 2
         wt = self.park(1, 3)
         with self.assertLogs(agentd.log, "INFO"):
-            self.d.trim()
+            self.trim()
         self.assertFalse((wt / "target").exists())
         del self.d.repos["O/R"]["clean"]
         other = self.park(2, 300)
-        self.d.trim()
+        self.trim()
         self.assertTrue((other / "target").exists())
+
+    def test_a_slow_clean_does_not_block(self):
+        gate = self.tmp / "gate"
+        self.d.repos["O/R"]["clean"] = f"echo x >> cleans; while [ ! -e {gate} ]; do sleep 0.02; done; sleep 2"
+        wt = self.park(1, 25)
+        began = time.monotonic()
+        with self.assertLogs(agentd.log, "INFO"):
+            self.d.trim()
+            self.assertLess(time.monotonic() - began, 1)
+            self.assertIn("o/r#1", self.d.cleaning)
+            self.d.trim()  # at most one clean per task at a time
+            self.assertEqual(len(self.d.cleaning), 1)
+            self.assertIsNone(self.d.get("o/r#1")["cleaned_at"])
+            gate.touch()
+            self.wait()
+        self.assertEqual((wt / "cleans").read_text(), "x\n")
+        self.assertIsNotNone(self.d.get("o/r#1")["cleaned_at"])
+
+    def test_no_launch_or_removal_while_cleaning(self):
+        gate = self.tmp / "gate"
+        self.d.repos["O/R"]["clean"] = f"while [ ! -e {gate} ]; do sleep 0.02; done"
+        wt = self.park(1, 25, phase="review")
+        self.d.put("o/r#1", session="s")
+        launched = []
+        self.d.launch = lambda *a: launched.append(a)
+        self.d.pick = lambda repo, agent: True
+        self.d.session_agent = lambda t: "claude"
+        self.d.feedback = lambda t, review=False: "go"
+        self.d.cleanup = lambda t: launched.append("cleanup")
+        self.d.swept_at = agentd.time.monotonic()
+        self.d.coord = type("C", (), {"prune": lambda s: None})()
+        self.d.key = lambda c: f"o/r#{c['number']}"
+        card = {"id": "item", "status": "Ready", "content": {"type": "Issue", "number": 1, "subs": [], "title": "x"}}
+        self.d.board = type("B", (), {"load_fields": lambda s: None, "items": lambda s: [card]})()
+        with mock.patch.object(agentd, "CONFIG", self.tmp / "missing.toml"), self.assertLogs(agentd.log):
+            self.d.tick()  # starts the clean, then leaves the card alone
+            self.assertIn("o/r#1", self.d.cleaning)
+            self.assertEqual(launched, [])
+            self.d.sweep({"o/r#1": dict(card, status="Done")})
+            self.assertTrue(wt.exists())
+            gate.touch()
+            self.wait()
+            self.d.tick()
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(launched[0][0], "o/r#1")
+
+    def test_timeout_kills_the_group(self):
+        pidfile = self.tmp / "pid"
+        self.d.repos["O/R"]["clean"] = f"sleep 60 & echo $! > {pidfile}; wait"
+        self.park(1, 25)
+        began = time.monotonic()
+        with mock.patch.object(agentd, "CLEAN_TIMEOUT", 0.5), self.assertLogs(agentd.log, "INFO") as logs:
+            self.trim()
+        self.assertLess(time.monotonic() - began, 10)
+        child = int(pidfile.read_text())
+        time.sleep(0.1)
+        self.assertFalse(Path(f"/proc/{child}").exists() and "Z" not in
+                         Path(f"/proc/{child}/stat").read_text().split()[2])
+        self.assertIn("clean timed out", "\n".join(logs.output))
+        self.assertIsNotNone(self.d.get("o/r#1")["cleaned_at"])
 
 
 if __name__ == "__main__":
