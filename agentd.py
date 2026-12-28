@@ -46,6 +46,7 @@ CONFIG = Path(os.environ.get("AGENTD_CONFIG", "~/.config/agentd/config.toml")).e
 STATE_DIR = Path("~/.local/state/agentd").expanduser()
 LEFTOVERS = STATE_DIR / "leftovers"  # uncommitted diffs of worktrees removed at cleanup
 SWEEP_SECONDS = 3600  # how often the sweep looks for finished and orphaned worktrees
+CLEAN_TIMEOUT = 1800  # seconds an idle `clean` may run before its process group is killed
 STATUSES = ["Backlog", "Ready", "In progress", "Needs input", "In review", "Done"]
 PARKED = {"review": "In review", "waiting": "Needs input"}  # task phase -> card status
 
@@ -1262,6 +1263,7 @@ class Daemon:
         self.db = open_db(STATE_DIR / "agentd.db")
         self.lock = threading.Lock()
         self.running = {}
+        self.cleaning = {}  # task key -> the thread running its idle `clean` (see trim)
         self.fb_seen = {}  # task key -> GitHub time of the newest feedback handed to its next run
         self.progress = {}  # task key -> Progress of its running job
         self.swept_at = None  # time.monotonic() of the last sweep
@@ -1477,7 +1479,7 @@ class Daemon:
         for key, it in cards.items():
             c = it["content"]
             repo = key.split("#")[0]
-            if key in self.running:
+            if key in self.running or key in self.cleaning:  # a clean in its worktree: launch after it
                 continue
             status, t = it.get("status"), self.get(key)
             full = len(self.running) >= self.cfg.get("max_parallel", 2)
@@ -2114,11 +2116,12 @@ class Daemon:
             return
         with self.lock:
             rows = self.db.execute("select * from tasks where worktree is not null").fetchall()
+            cleaning = set(self.cleaning)
         by_path = {}
         for t in rows:
             by_path.setdefault(os.path.realpath(t["worktree"]), []).append(t)
         # A starting job creates its worktree before it writes the path to its task.
-        busy = {f"{k.split('#')[0].split('/')[-1]}-{k.split('#')[1]}" for k in self.running}
+        busy = {f"{k.split('#')[0].split('/')[-1]}-{k.split('#')[1]}" for k in (*self.running, *cleaning)}
         for wt in sorted(self.root.iterdir()):
             if wt.is_symlink() or not wt.is_dir() or wt.name in busy:
                 continue
@@ -2130,7 +2133,8 @@ class Daemon:
                         log.warning("sweep: %s is not a git worktree; leaving it alone", wt)
                     elif self.remove_worktree(wt, src):
                         log.info("removed orphan worktree %s", wt)
-                elif all(t["key"] not in self.running and self.finished(t, cards) for t in tasks):
+                elif all(t["key"] not in self.running and t["key"] not in cleaning and self.finished(t, cards)
+                         for t in tasks):
                     for t in tasks:
                         self.cleanup(t)
             except Exception:
@@ -2145,27 +2149,44 @@ class Daemon:
                     and t["phase"] in PARKED and self.pr_state(t) in ("MERGED", "CLOSED"))
 
     def trim(self):
-        """Run the repo's `clean` command once in each worktree parked longer than idle_clean_hours with no agent
-        in it, to free build output. It runs again only after the task's next agent run."""
+        """Start the repo's `clean` command, in a background thread, once in each worktree parked longer than
+        idle_clean_hours with no agent in it, to free build output. It runs again only after the task's next agent
+        run. While it runs, the task is in `self.cleaning` and tick() leaves its card alone, so no agent starts in
+        the worktree (and the worktree is not removed) until the clean is over."""
         with self.lock:
             rows = self.db.execute("select * from tasks where phase in ('waiting', 'review') and cleaned_at is null "
                                    "and worktree is not null").fetchall()
         for t in rows:
             rc = self.repo_table(t["repo"])
             parked = t["parked_at"] or t["since"]
-            if not rc.get("clean") or t["key"] in self.running or not parked or not Path(t["worktree"]).is_dir():
+            if not rc.get("clean") or t["key"] in self.running or t["key"] in self.cleaning or not parked \
+                    or not Path(t["worktree"]).is_dir():
                 continue
             if utcnow() - parse_ts(parked) < timedelta(hours=self.opt(rc, "idle_clean_hours", 24)):
                 continue
             log.info("%s: idle since %s; running clean in %s", t["key"], parked, t["worktree"])
-            try:
-                r = subprocess.run(["bash", "-c", rc["clean"]], cwd=t["worktree"], capture_output=True, text=True,
-                                   timeout=1800)
-                if r.returncode:
-                    log.warning("%s: clean failed: %s", t["key"], (r.stderr or r.stdout).strip()[-500:])
-            except subprocess.TimeoutExpired:
-                log.warning("%s: clean timed out", t["key"])
-            self.put(t["key"], cleaned_at=utcnow().isoformat())
+            th = threading.Thread(target=self.clean, args=(t["key"], rc["clean"], t["worktree"]), daemon=True,
+                                  name=f"clean {t['key']}")
+            with self.lock:
+                self.cleaning[t["key"]] = th
+            th.start()
+
+    def clean(self, key, cmd, wt):
+        """Run one `clean` (the thread trim() starts), then mark the task cleaned so it runs once per parking."""
+        try:
+            code, out = run_hook(cmd, wt, CLEAN_TIMEOUT)
+            if code is None:
+                log.warning("%s: clean timed out after %ds: %s", key, CLEAN_TIMEOUT, out.strip()[-500:])
+            elif code:
+                log.warning("%s: clean failed: %s", key, out.strip()[-500:])
+            else:
+                log.info("%s: clean done", key)
+            self.put(key, cleaned_at=utcnow().isoformat())
+        except Exception:
+            log.exception("%s: clean failed", key)
+        finally:
+            with self.lock:
+                self.cleaning.pop(key, None)
 
     def run(self):
         self.recover()
