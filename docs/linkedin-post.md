@@ -1,17 +1,9 @@
-I've got more ideas for my side projects than evenings to work on them.
-I'd still spend a good part of those evenings sat at a terminal waiting for Claude Code to finish.
+agentd is a small daemon I wrote that runs Claude Code on GitHub issues. I write an issue, move its card to Ready on a GitHub Projects board, and agentd has the agent work on it in its own git worktree and open a pull request. If the agent's unsure about something it asks on the issue and carries on once I've replied. When I run out of Claude usage, Codex takes over.
 
-It occurred to me I might as well put what I wanted done in a GitHub issue and go and do something else.
+Most of my time with it goes into writing the issues. I get fewer questions if I take the time to explain the problem properly and write down how to check that it works. After that it's mostly reading diffs. The agents still misread an issue every now and then, so I read every one before merging.
 
-So I wrote agentd, a small daemon that watches a GitHub Projects board. Once I move a card to Ready, agentd runs Claude Code on the issue and opens a pull request. If the agent's unsure about something it asks me on the issue and carries on once I've replied. If I run out of Claude usage, Codex takes over.
+The review happens on the PR. I get a Telegram message whenever a card changes status, so if I'm away from the computer I can open the PR on my phone, leave a few comments and write AGENT GO, and there's a new commit by the time I'm back.
 
-I get a Telegram message whenever a card changes status - if it's in review I can open the PR on my phone and leave a few comments. I write AGENT GO when I'm done and by the time I'm back there's a new commit.
+It's a single Python file and MIT-licensed: https://github.com/HallowDance/agentd
 
-What takes me the longest these days is deciding what exactly I want done and explaining it in the issue - the agents do the actual typing. They do still misread things every now and then, so I read every diff before merging.
-
-It's a single Python file and MIT-licensed:
-https://github.com/HallowDance/agentd
-
-More on my blog:
-https://theorycorner.com/agentd.html
-https://theorycorner.com/agentd-update.html
+I've written about how it works in more detail at https://theorycorner.com/agentd.html and https://theorycorner.com/agentd-update.html
