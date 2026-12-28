@@ -63,6 +63,7 @@ EVENTS = {"ready for review": ("🟣", "In review"), "needs input": ("🟠", "Ne
 SHOTS_DIR = ".agentd-shots"   # agent screenshots, uploaded by the daemon and linked from the PR
 SHOTS_BRANCH = "agentd-shots"  # orphan branch in the task's repo that holds them; never merged
 SHOTS_RE = re.compile(r"\]\((" + re.escape(SHOTS_DIR) + r"/([\w.-]+\.(?:png|jpe?g|gif|webp)))\)")
+VERDICT_RE = re.compile(r"^[ \t]*(?:DONE|NEEDS_INPUT):", re.M)
 LIMIT_RE = re.compile(r"hit your [\w ]*limit|usage limit|limit reached|rate.?limit|quota", re.I)
 
 SYSTEM_PROMPT = """\
@@ -101,6 +102,12 @@ conflict keeping the intent of both sides, `git rebase --continue`, re-run the p
 as before. Don't merge {base} into the branch."""
 
 log = logging.getLogger("agentd")
+
+
+def verdict(text):
+    """The final message from its DONE:/NEEDS_INPUT: line on: agents sometimes write a line or two before it."""
+    m = VERDICT_RE.search(text)
+    return text[m.start():].lstrip() if m else text
 
 
 class LimitHit(Exception):
@@ -1852,8 +1859,9 @@ class Daemon:
         token = self.coord.mint(t)
         prog = self.progress.get(t["key"])
         try:
-            return (self.run_codex if agent == "codex" else self.run_claude)(
+            result, session = (self.run_codex if agent == "codex" else self.run_claude)(
                 t, prompt, session, token, prog.event if prog else lambda ev: None)
+            return verdict(result), session
         finally:
             self.coord.revoke(token)
             self.coord.drop_claims(t["key"])
@@ -2010,9 +2018,11 @@ class Daemon:
             self.put(key, phase="review")
             self.notify(key, "ready for review", self.get(key)["pr"])
         elif result.startswith("NEEDS_INPUT:"):
-            self.park(t, result.removeprefix("NEEDS_INPUT:").strip() + "\n\n_Reply here and I'll continue._")
+            questions = self.publish_shots(t, result.removeprefix("NEEDS_INPUT:").strip())
+            self.park(t, questions + "\n\n_Reply here and I'll continue._")
         else:
-            self.park(t, f"I stopped without a DONE/NEEDS_INPUT verdict. Last message:\n\n{result[-3000:]}")
+            self.park(t, "I stopped without a DONE/NEEDS_INPUT verdict. Last message:\n\n"
+                      + self.publish_shots(t, result[-3000:]))
 
     def park(self, t, body):
         self.comment(t["repo"], t["number"], body)
