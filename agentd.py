@@ -1884,7 +1884,7 @@ class Daemon:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump({"mcpServers": {"agentd": self.mcp_server(token, self.coord.path)}}, f)
-        args = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose",
+        args = ["claude", "-p", "--output-format", "stream-json", "--verbose",
                 "--permission-mode", rc.get("permission_mode", self.cfg.get("permission_mode", "auto")),
                 "--settings", json.dumps(settings), "--mcp-config", str(mcp),
                 "--append-system-prompt", SYSTEM_PROMPT.format(repo=t["repo"], number=t["number"], branch=t["branch"], base=t["base"], shots=SHOTS_DIR),
@@ -1901,7 +1901,7 @@ class Daemon:
             args += ["--session-id", session]
         timeout = 60 * rc.get("timeout_minutes", self.cfg.get("timeout_minutes", 60))
         try:
-            r = stream(args, t["worktree"], timeout, on_event)
+            r = stream(args, t["worktree"], timeout, on_event, input=prompt)  # stdin: no argv size cap, not in ps
         finally:
             mcp.unlink(missing_ok=True)
         out = None
