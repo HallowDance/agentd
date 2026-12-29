@@ -18,6 +18,7 @@ before it is closed. With all of them closed the Epic goes to Done.
 import argparse
 import base64
 import fnmatch
+import hashlib
 import html
 import json
 import logging
@@ -48,6 +49,7 @@ LEFTOVERS = STATE_DIR / "leftovers"  # uncommitted diffs of worktrees removed at
 SWEEP_SECONDS = 3600  # how often the sweep looks for finished and orphaned worktrees, and for orphaned PRs
 AGENT_BRANCH_RE = re.compile(r"^agent/(\d+)-")  # agentd's branches: agent/<issue number>-<slug>
 CLEAN_TIMEOUT = 1800  # seconds an idle `clean` may run before its process group is killed
+SELF = Path(__file__).resolve()  # the code this process runs; a change to it restarts the daemon (see code_stamp)
 STATUSES = ["Backlog", "Ready", "In progress", "Needs input", "In review", "Done"]
 PARKED = {"review": "In review", "waiting": "Needs input"}  # task phase -> card status
 
@@ -60,7 +62,8 @@ AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
 EVENTS = {"ready for review": ("🟣", "In review"), "needs input": ("🟠", "Needs input"), "failed": ("🔴", "Failed"),
           "done": ("✅", "Done"), "waiting for usage": ("⏳", "Waiting for usage"),
           "interrupted by a restart": ("🔁", "Interrupted by a restart"),
-          "post-merge failed": ("🔴", "Post-merge hook failed"), "orphaned PR": ("🟠", "Orphaned PR")}
+          "post-merge failed": ("🔴", "Post-merge hook failed"),
+          "restarting": ("🔄", "Restarting on new code"), "not restarting": ("🔴", "New code does not compile")}
 SHOTS_DIR = ".agentd-shots"   # agent screenshots, uploaded by the daemon and linked from the PR
 SHOTS_BRANCH = "agentd-shots"  # orphan branch in the task's repo that holds them; never merged
 SHOTS_RE = re.compile(r"\]\((" + re.escape(SHOTS_DIR) + r"/([\w.-]+\.(?:png|jpe?g|gif|webp)))\)")
@@ -236,6 +239,14 @@ UPDATE_CARD = ("Set board fields (Model, Priority, Size, dates, ...) on an exist
                "An issue not on the board yet is added in Backlog. Status is never changed: the owner moves cards. "
                "Use it to fill in cards that are missing values.")
 OWNER_METHODS = {"tools", "create_issue", "update_card"}
+def code_stamp(path=None):
+    """A short hash of agentd's source file (following the symlink), or None when it can't be read."""
+    try:
+        return hashlib.sha256(Path(path or SELF).read_bytes()).hexdigest()[:10]
+    except OSError:
+        return None
+
+
 def worktree_name(repo, number):
     """The worktree directory name for `owner/name#number`; unique per owner, unlike the old `name-number`."""
     return f"{repo.replace('/', '-')}-{number}"
@@ -1281,6 +1292,9 @@ class Daemon:
         self.coord.on_estimate = self.estimated
         self.coord.serve(socket_path())
         self.hooks = PostMerge(self.coord.fetch, self.comment, self.notify)
+        self.code = code_stamp()  # the source this process loaded
+        self.restart_for = None  # stamp of new code waiting for running work to finish (see restart_due)
+        self.bad_code = None  # stamp of new code that failed to compile; not loaded until it changes again
 
     # --- state ---------------------------------------------------------------
 
@@ -1395,8 +1409,9 @@ class Daemon:
                          "-f", f"tree={tree}")["sha"]
         sh(["gh", "api", "-X", "POST", f"repos/{repo}/git/refs", "-f", f"ref=refs/heads/{SHOTS_BRANCH}", "-f", f"sha={commit}"])
 
-    def notify(self, key, event, pr=None):
-        """Tell the owner that task `key` reached `event` (a key of EVENTS); `pr` is its PR number, if any."""
+    def notify(self, key, event, pr=None, wait=False):
+        """Tell the owner that task `key` reached `event` (a key of EVENTS); `pr` is its PR number, if any.
+        A `key` without "#" is about the daemon itself. With `wait`, Telegram is sent before returning."""
         cmd = self.cfg.get("notify_cmd", ["notify-send", "agentd"])
         if cmd:
             try:
@@ -1407,12 +1422,17 @@ class Daemon:
         if tg:
             t = self.get(key)
             text = self.telegram_text(key, event, t["title"] if t else None, pr)
-            threading.Thread(target=self.telegram, args=(tg, text), daemon=True).start()
+            if wait:
+                self.telegram(tg, text)
+            else:
+                threading.Thread(target=self.telegram, args=(tg, text), daemon=True).start()
 
     @staticmethod
     def telegram_text(key, event, title=None, pr=None):
         """The status on its own line, then the issue as a short link with its title, then the PR."""
         emoji, label = EVENTS.get(event, ("🔔", event))
+        if "#" not in key:
+            return f"{emoji} <b>{html.escape(label)}</b>\n{html.escape(key)}"
         repo, n = key.split("#")
         base = f"https://github.com/{repo}"
         issue = f'<a href="{base}/issues/{n}">{html.escape(repo.split("/")[1])}#{n}</a>'
@@ -1487,7 +1507,8 @@ class Daemon:
         cards = {self.key(it["content"]): it for it in items if (it.get("content") or {}).get("type") == "Issue"}
         if self.swept_at is None or time.monotonic() - self.swept_at >= SWEEP_SECONDS:
             self.sweep(cards)
-        self.trim()
+        if not self.restart_for:  # a pending restart waits for running cleans, so start no new ones
+            self.trim()
         for key, it in cards.items():
             if key in self.running or key in self.cleaning:  # a clean in its worktree: launch after it
                 continue
@@ -1504,7 +1525,8 @@ class Daemon:
         c = it["content"]
         repo = key.split("#")[0]
         status, t = it.get("status"), self.get(key)
-        full = len(self.running) >= self.cfg.get("max_parallel", 2)
+        # A pending restart launches nothing, so the running agents drain and it can go ahead.
+        full = len(self.running) >= self.cfg.get("max_parallel", 2) or bool(self.restart_for)
 
         if c["subs"]:
             if status == "Ready" or (status == "In progress" and t and t["phase"] == "epic"):
@@ -2403,6 +2425,36 @@ class Daemon:
             with self.lock:
                 self.cleaning.pop(key, None)
 
+    def restart_due(self):
+        """True when agentd's source changed since this process loaded it and nothing is running any more: no agent,
+        no idle `clean`, no `post_merge`. Until then card() launches nothing new. New code that doesn't compile is
+        reported once and ignored until the file changes again. `restart_on_update = false` turns this off."""
+        new = code_stamp()
+        if not self.cfg.get("restart_on_update", True) or not self.code or not new or new in (self.code, self.bad_code):
+            self.restart_for = None
+            return False
+        if self.restart_for != new:
+            try:
+                compile(SELF.read_bytes(), str(SELF), "exec")
+            except (SyntaxError, ValueError, OSError) as e:
+                log.error("agentd code changed (%s -> %s) but does not compile; not restarting: %s", self.code, new, e)
+                self.bad_code, self.restart_for = new, None
+                self.notify(f"agentd ({self.code} -> {new})", "not restarting")
+                return False
+        with self.hooks.lock:
+            hooks = sorted({*self.hooks.threads, *self.hooks.pending})
+        busy = [*self.running, *self.cleaning, *(f"post_merge {r}" for r in hooks)]
+        if self.restart_for != new:
+            self.restart_for = new
+            if busy:
+                log.info("agentd code changed (%s -> %s); launching nothing new, restarting once %s finish",
+                         self.code, new, ", ".join(busy))
+        if busy:
+            return False
+        log.info("agentd code changed (%s -> %s); restarting", self.code, new)
+        self.notify(f"agentd ({self.code} -> {new})", "restarting", wait=True)
+        return True
+
     def run(self):
         self.recover()
         while True:
@@ -2411,7 +2463,16 @@ class Daemon:
             except Exception:
                 log.exception("tick failed")
             self.hooks.start()
+            try:
+                if self.restart_due():
+                    break
+            except Exception:
+                log.exception("checking for new agentd code failed")
             time.sleep(self.cfg.get("poll_seconds", 120))  # the config tick() just re-read
+        # Same PID, so systemd sees no exit; the new process's recover() finds no running task.
+        self.coord.close()
+        logging.shutdown()
+        os.execv(sys.executable, [sys.executable, str(SELF), *sys.argv[1:]])
 
 
 def tool_result(text, error=False):
