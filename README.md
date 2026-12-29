@@ -172,6 +172,30 @@ Closing an issue or merging a PR is noticed on the next poll.
   the daemon leaves that card alone: a launch (a Ready move, a reply, the review codeword) waits for the first poll
   after the clean ends, and the worktree is not removed until then either.
 
+### Orphaned PRs
+
+Once a task is cleaned up, agentd stops watching it. An open PR can be left behind, for example after a merge from
+**Done** failed before agentd kept such tasks, or after the issue was closed on GitHub (by hand or by a project's
+auto-close workflow) and the card moved to **Done**. At startup and then about once an hour, the daemon lists the open
+PRs in every repo of the config and the board. For each PR from an `agent/<n>-...` branch whose task it no longer
+tracks, it looks at issue `#n`'s card:
+
+- **Card Done:** the PR is merged as if the card had just been moved there. If GitHub refuses (conflicts, say), the
+  issue is reopened, the card goes back to **In review** with GitHub's error on the issue, and you get a `failed`
+  notification.
+- **Issue closed, card not Done:** the issue is reopened, the card goes to **In review** with a comment (it mentions
+  merge conflicts when GitHub reports any), and you get an `orphaned PR` notification.
+- **Issue not on the board:** a warning is logged and you get one `orphaned PR` notification. Nothing else happens.
+- **Issue open, card not Done:** nothing happens. If you move the card to **Done** later, the next sweep merges the PR.
+
+A PR it acted on is tracked again as an In review task, so the normal card handling takes over and the sweep doesn't
+act on it twice. Each finding is logged on one line, and each sweep ends with a `PR sweep: ...` summary line. PRs from
+other branches are never touched.
+
+`orphan_prs` controls the sweep (per repo too): `"log"` (the default) only logs what it would do, `"act"` does it,
+`"off"` skips the repo. Look at the log of the first sweep (`journalctl --user -u agentd | grep 'PR sweep'`) before you
+set `"act"`. The config is re-read on every poll, but the sweep itself runs only hourly or at a restart.
+
 ### Post-merge hook
 
 Some repos run straight from their local clone (a game server, a wiki). To keep that clone in step with the remote,
@@ -464,6 +488,7 @@ Claude can't run `git fetch` (denied in `BASE_DISALLOWED`), so `fetch_base` is i
 | `codex_network` | `true` | yes | Network inside the Codex sandbox |
 | `codex_writable_roots` | `[]` | yes | Extra writable directories for Codex |
 | `worktree_root` | `~/agents/worktrees` | | One worktree per issue |
+| `orphan_prs` | `log` | yes | Open agent PRs left behind by finished tasks: `log`, `act` or `off` (see [Orphaned PRs](#orphaned-prs)) |
 | `idle_clean_hours` | 24 | yes | Parked this long, a worktree gets the repo's `clean` command (see [Worktree cleanup](#worktree-cleanup)) |
 | `notify_cmd` | `["notify-send", "agentd"]` | | Command run with `<task> <event>` appended; `[]` disables it |
 | `restart_on_update` | `true` | | Restart on agentd's own new code once no agent runs (see [Restarts](#restarts-and-closed-cards)) |

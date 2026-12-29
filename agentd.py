@@ -46,7 +46,8 @@ MARK = "🤖 **agentd**"
 CONFIG = Path(os.environ.get("AGENTD_CONFIG", "~/.config/agentd/config.toml")).expanduser()
 STATE_DIR = Path("~/.local/state/agentd").expanduser()
 LEFTOVERS = STATE_DIR / "leftovers"  # uncommitted diffs of worktrees removed at cleanup
-SWEEP_SECONDS = 3600  # how often the sweep looks for finished and orphaned worktrees
+SWEEP_SECONDS = 3600  # how often the sweep looks for finished and orphaned worktrees, and for orphaned PRs
+AGENT_BRANCH_RE = re.compile(r"^agent/(\d+)-")  # agentd's branches: agent/<issue number>-<slug>
 CLEAN_TIMEOUT = 1800  # seconds an idle `clean` may run before its process group is killed
 SELF = Path(__file__).resolve()  # the code this process runs; a change to it restarts the daemon (see code_stamp)
 STATUSES = ["Backlog", "Ready", "In progress", "Needs input", "In review", "Done"]
@@ -281,7 +282,8 @@ def open_db(path):
         create index if not exists notes_repo on notes(repo, id);
         create index if not exists notes_key on notes(key, ts);
         create table if not exists task_files(key text, path text, primary key(key, path));
-        create table if not exists runs(repo text, kind text, seconds real, ended text);""")
+        create table if not exists runs(repo text, kind text, seconds real, ended text);
+        create table if not exists orphans(pr text primary key, reason text, at text);""")
     for col, kind in (("size", "text"), ("steps", "int"), ("agent", "text")):  # runs from before step-based ETAs
         try:
             db.execute(f"alter table runs add column {col} {kind}")
@@ -1284,6 +1286,7 @@ class Daemon:
         self.fb_seen = {}  # task key -> GitHub time of the newest feedback handed to its next run
         self.progress = {}  # task key -> Progress of its running job
         self.swept_at = None  # time.monotonic() of the last sweep
+        self.prs_swept_at = None  # time.monotonic() of the last orphaned-PR sweep
         self.coord = Coord(lambda: self.cfg, self.db, self.lock)
         self.coord.board = self.board
         self.coord.on_estimate = self.estimated
@@ -1513,6 +1516,9 @@ class Daemon:
                 self.card(key, it, cards)
             except Exception:  # one card's GitHub hiccup must not hold up the rest of the board
                 log.exception("%s: handling the card failed", key)
+        # After the cards, so a task card() just finished is seen as untracked, and one it acted on is not acted on twice.
+        if self.prs_swept_at is None or time.monotonic() - self.prs_swept_at >= SWEEP_SECONDS:
+            self.sweep_prs(cards)
 
     def card(self, key, it, cards):
         """One poll's work on a card that has no job running."""
@@ -2273,6 +2279,111 @@ class Daemon:
         card = (cards or {}).get(t["key"])
         return bool(card and card.get("status") == "Done" and t["pr"]
                     and t["phase"] in PARKED and self.pr_state(t) in ("MERGED", "CLOSED"))
+
+    def sweep_prs(self, cards):
+        """Find open PRs from agentd's branches whose task agentd no longer tracks (cleaned up after a failed merge,
+        or after the issue was closed) while the work is finished on the board: the issue is closed or the card is
+        Done. A Done card's PR is merged (the owner approved it); a closed issue's is sent back to In review. A PR
+        whose issue is not on the board is only reported. `orphan_prs` = "log" (the default) only logs what it would
+        do, "act" does it, "off" skips the repo. An acted-on task is tracked again, so card() handles it from then."""
+        self.prs_swept_at = time.monotonic()
+        repos = {r.lower(): r for r in [*self.repos, *(k.split("#")[0] for k in cards)]}
+        counts = {"open": 0, "merge": 0, "merged": 0, "back": 0, "off the board": 0}
+        acting = False
+        for repo in sorted(repos.values()):
+            mode = self.opt(self.repo_table(repo), "orphan_prs", "log")
+            if mode not in ("log", "act"):
+                continue
+            acting |= mode == "act"
+            try:
+                prs = gh_json("pr", "list", "-R", repo, "--state", "open", "--limit", "1000",
+                              "--json", "number,headRefName,baseRefName,mergeable")
+            except Exception as e:
+                log.warning("PR sweep: listing %s's open PRs failed: %s", repo, e)
+                continue
+            seen = set()
+            for pr in prs:
+                m = AGENT_BRANCH_RE.match(pr["headRefName"])
+                if not m:
+                    continue
+                counts["open"] += 1
+                seen.add(f"{repo}#{pr['number']}")
+                try:
+                    found = self.orphan_pr(repo, int(m[1]), pr, cards, mode == "act")
+                except Exception:
+                    log.exception("PR sweep: handling %s PR #%s failed", repo, pr["number"])
+                    continue
+                if found:
+                    counts[found] += 1
+                    counts["merge"] += found == "merged"
+            with self.lock:  # markers of PRs that are no longer open
+                for (k,) in self.db.execute("select pr from orphans").fetchall():
+                    if k.lower().startswith(f"{repo.lower()}#") and k not in seen:
+                        self.db.execute("delete from orphans where pr=?", (k,))
+                self.db.commit()
+        log.info("PR sweep%s: %d open agent PRs, %d to merge (%d merged), %d sent back to review, %d off the board",
+                 "" if acting else " (log only)", counts["open"], counts["merge"], counts["merged"], counts["back"],
+                 counts["off the board"])
+
+    def orphan_pr(self, repo, n, pr, cards, act):
+        """One open PR from the branch of issue `n` -> what the sweep found: "merge" or "merged" (card Done), "back"
+        (issue closed), "off the board", or None (agentd still tracks it, or the work isn't finished)."""
+        key, num = f"{repo}#{n}", pr["number"]
+        t = self.get(key)
+        if key in self.running or (t and t["phase"] not in ("done", "epic")):
+            return None
+        it = cards.get(key)
+        verb = "" if act else "would "
+        if not it:
+            marker = f"{repo}#{num}"
+            with self.lock:
+                if self.db.execute("select 1 from orphans where pr=?", (marker,)).fetchone():
+                    return "off the board"
+            log.warning("PR sweep: %s PR #%s is open but issue #%s is not on the board; %snotify", repo, num, n, verb)
+            if act:
+                self.notify(key, "orphaned PR", num)
+                with self.lock:
+                    self.db.execute("insert or replace into orphans(pr, reason, at) values(?, ?, ?)",
+                                    (marker, "off the board", utcnow().isoformat()))
+                    self.db.commit()
+            return "off the board"
+        c = it["content"]
+        closed = c.get("state") == "CLOSED"
+        if it.get("status") != "Done" and not closed:
+            return None  # still in front of the owner; a later move to Done is caught by the next sweep
+        state = f"card {it.get('status') or 'without status'}, issue {'closed' if closed else 'open'}, " \
+                f"mergeable {pr.get('mergeable') or 'UNKNOWN'}"
+        if it.get("status") == "Done":
+            log.info("PR sweep: %s PR #%s is open (%s); %smerge it", key, num, state, verb)
+            if not act:
+                return "merge"
+            t = self.revive(key, repo, n, it, pr, t)
+            if not self.merge(t, it["id"], closed=closed):  # it reopened the issue, commented, In review, notified
+                return "back"
+            self.cleanup(self.get(key))
+            if not t["worktree"]:  # cleanup() tells only about tasks with a worktree
+                self.notify(key, "done", num)
+            return "merged"
+        log.info("PR sweep: %s PR #%s is open (%s); %sreopen the issue and move the card to In review", key, num,
+                 state, verb)
+        if not act:
+            return "back"
+        t = self.revive(key, repo, n, it, pr, t)
+        self.reopen(t)
+        self.board.set_status(it["id"], "In review")
+        conflict = f" GitHub reports merge conflicts with `{pr['baseRefName']}`." \
+            if pr.get("mergeable") == "CONFLICTING" else ""
+        self.comment(repo, n, f"I reopened this issue because PR #{num} is still open and unmerged.{conflict} "
+                     "Move the card to **Done** to merge it, or close the PR to drop it.")
+        self.notify(key, "orphaned PR", num)
+        return "back"
+
+    def revive(self, key, repo, n, it, pr, t):
+        """Track an orphaned PR's task again, parked In review, so card() handles its next moves."""
+        self.put(key, repo=repo, number=n, item_id=it["id"], title=it["content"].get("title") or (t and t["title"]),
+                 branch=pr["headRefName"], base=pr["baseRefName"], pr=pr["number"], phase="review",
+                 since=t["since"] if t and t["since"] else utcnow().isoformat())
+        return self.get(key)
 
     def trim(self):
         """Start the repo's `clean` command, in a background thread, once in each worktree parked longer than

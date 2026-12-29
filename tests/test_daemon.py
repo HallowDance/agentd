@@ -48,7 +48,7 @@ class Tick(unittest.TestCase):
         d.board.items.return_value = [
             {"id": "i1", "content": {"type": "Issue", "number": 1, "repository": "me/a"}},
             {"id": "i2", "content": {"type": "Issue", "number": 2, "repository": "me/a"}}]
-        d.swept_at, d.trim = float("inf"), lambda: None
+        d.swept_at, d.prs_swept_at, d.trim = float("inf"), float("inf"), lambda: None
         seen = []
 
         def card(key, it, cards):
