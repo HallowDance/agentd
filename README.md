@@ -129,6 +129,22 @@ elsewhere holds the queue until it is closed. Up to 50 sub-issues per Epic are r
 ### Restarts and closed cards
 
 - **Daemon restart.** A Claude task that was running resumes its session: its card goes back to **Ready** with a comment, and the next poll continues it (the agent is told to check `git status` and `git log`). Claude's session ID is saved before the run starts, so this also covers a timeout. Codex reports its ID only at the end, so an interrupted Codex task is parked in **Needs input**; move it to **Ready** to start it again. A restart also revokes every [token](#coordination) and drops every claim.
+- **New agentd code.** The daemon notices when its own source file (`agentd.py`, following the `~/.local/bin`
+  symlink) has changed since it started, on the poll after the change: a merged agentd PR that the clone's
+  [`post_merge`](#post-merge-hook) `git pull` brought in, or a hand edit. From then on it launches no new agent (Ready
+  cards wait; merges, cleanup and the rest of the poll go on) and starts no idle `clean`. Once no agent, `clean` or
+  `post_merge` is running, it logs `agentd code changed (<old> -> <new>); restarting`, sends a 🔄 notification and
+  replaces itself with the new code (`execv`, same PID, so systemd sees no exit). No running session is cut off, and
+  the new process starts with nothing to recover. `<old>` and `<new>` are short hashes of the file. New code that does
+  not compile is not loaded: the daemon logs the error, sends a 🔴 notification once and keeps running the old code
+  until the file changes again. Set `restart_on_update = false` to turn this off and restart by hand.
+  To have merged agentd PRs reach the running daemon, give agentd's own repo table a `post_merge` that pulls:
+
+  ```toml
+  [repos."me/agentd"]
+  path = "~/src/agentd"   # the clone ~/.local/bin/agentd points into
+  post_merge = "git pull --ff-only"
+  ```
 - **Issue closed.** The card moves to **Done** and the worktree is removed (on the next poll after the agent's turn, if one is running). If the task's PR is still open, the daemon reopens the issue instead, keeps the card in **In review** and comments why.
 - **PR merged.** The card moves to **Done** and the worktree is removed.
 - **PR closed without merging.** The card moves to **Needs input** with a comment. Reply with what to change (or move it to **Ready**) and the next `DONE:` opens a new PR.
@@ -221,6 +237,11 @@ Each time a task changes state, `notify_cmd` runs with `<task> <event>` appended
 | ⏳ | Waiting for usage | Every agent is out of usage; the card waits in Ready |
 | 🔁 | Interrupted by a restart | A Codex task was parked by a daemon restart |
 | 🔴 | Post-merge hook failed | The repo's [`post_merge`](#post-merge-hook) command failed or timed out |
+| 🔄 | Restarting on new code | agentd's own code changed and nothing is running: it [restarts](#restarts-and-closed-cards) |
+| 🔴 | New code does not compile | agentd's code changed but has a syntax error; the old code keeps running |
+
+The two daemon events have no task: `notify_cmd` gets `agentd (<old> -> <new>) <event>`, and the Telegram message
+has that text in place of the issue link.
 
 The Telegram message has three lines: the emoji and status in bold, the issue as a short link plus its title, and the PR link when there is one.
 
@@ -445,6 +466,7 @@ Claude can't run `git fetch` (denied in `BASE_DISALLOWED`), so `fetch_base` is i
 | `worktree_root` | `~/agents/worktrees` | | One worktree per issue |
 | `idle_clean_hours` | 24 | yes | Parked this long, a worktree gets the repo's `clean` command (see [Worktree cleanup](#worktree-cleanup)) |
 | `notify_cmd` | `["notify-send", "agentd"]` | | Command run with `<task> <event>` appended; `[]` disables it |
+| `restart_on_update` | `true` | | Restart on agentd's own new code once no agent runs (see [Restarts](#restarts-and-closed-cards)) |
 | `review_auto_resume` | `true` | | Resume In review cards on the codeword |
 | `review_codeword` | `AGENT GO` | | Case-sensitive, whole words |
 | `progress_field` | `Progress` | | Board text field for [progress on cards](#progress-on-cards) |

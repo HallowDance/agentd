@@ -16,6 +16,7 @@ permission_mode = "auto"      # classifier-approved tool use; "acceptEdits" is s
 worktree_root = "~/agents/worktrees"
 # idle_clean_hours = 24          # a worktree parked this long gets its repo's `clean` command once (see README)
 notify_cmd = ["notify-send", "agentd"]   # [] disables desktop notifications
+# restart_on_update = true      # restart on agentd's own new code once no agent runs (see README)
 # review_auto_resume = true      # a new owner comment with the codeword resumes an In review card
 # review_codeword = "AGENT GO"   # case-sensitive, whole words
 # progress_field = "Progress"   # board text field for runtime, ETA and tokens (see README)

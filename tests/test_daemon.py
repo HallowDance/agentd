@@ -19,7 +19,7 @@ def daemon(cfg=None):
     d.db, d.lock = agentd.open_db(":memory:"), threading.Lock()
     d.cfg = cfg or {"owner": "Me"}
     d.owner, d.repos, d.running, d.clones, d.fb_seen = d.cfg["owner"], d.cfg.get("repos", {}), {}, None, {}
-    d.cleaning = {}
+    d.cleaning, d.restart_for = {}, None
     return d
 
 
