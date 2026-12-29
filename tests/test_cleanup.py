@@ -43,6 +43,7 @@ class Base(unittest.TestCase):
         d.db, d.lock = agentd.open_db(":memory:"), threading.Lock()
         self.addCleanup(d.db.close)
         d.cfg, d.repos, d.running, d.cleaning = {}, {}, {}, {}
+        d.prs_swept_at = float("inf")  # no orphaned-PR sweep (see test_orphans)
         d.root = self.tmp / "worktrees"
         d.root.mkdir()
         d.coord = type("C", (), {"drop_claims": lambda *a: None})()
