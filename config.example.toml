@@ -56,3 +56,5 @@ setup = "ln -s ~/src/another-repo/.venv .venv"   # runs once in each new worktre
 path = "~/src/game-server"
 post_merge = "git pull --ff-only && cargo build --release --manifest-path server/Cargo.toml"
 # post_merge_timeout_minutes = 15   # the hook's process group is killed after this long
+# pre_push = "tools/dev/check.sh"   # runs in the worktree before each push; a failure parks the card (README "Pre-push check")
+# pre_push_timeout_minutes = 30
