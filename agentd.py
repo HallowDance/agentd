@@ -1612,6 +1612,9 @@ class Daemon:
             err = (r.stderr or r.stdout).strip()[-1000:]
             if retry or not (t["worktree"] and Path(t["worktree"]).exists() and self.rebase(t)):
                 break
+            if pre := self.pre_push(t):
+                err = f"after rebasing, the repo's `pre_push` check failed:\n{pre}"
+                break
             sh(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
                 "push", "--force-with-lease", "origin", t["branch"]], cwd=t["worktree"])
         log.warning("%s: could not merge PR #%s: %s", t["key"], pr, err)
@@ -2131,6 +2134,9 @@ class Daemon:
             ahead = int(sh(["git", "rev-list", "--count", f"origin/{t['base']}..HEAD"], cwd=t["worktree"]).strip())
             if not ahead:
                 return self.park(t, f"I finished but made no commits:\n\n{summary}")
+            if err := self.pre_push(t):
+                return self.park(t, f"The repo's `pre_push` check failed, so I didn't push:\n\n```\n{err}\n```\n\n"
+                                    f"{summary}\n\nMove the card to **Ready** to retry.")
             # gh's credential helper covers https remotes (ssh ones ignore it)
             sh(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
                 "push", "-u", "--force-with-lease", "origin", t["branch"]], cwd=t["worktree"])
@@ -2156,6 +2162,21 @@ class Daemon:
         else:
             self.park(t, "I stopped without a DONE/NEEDS_INPUT verdict. Last message:\n\n"
                       + self.publish_shots(t, result[-3000:]))
+
+    def pre_push(self, t):
+        """Run the repo's `pre_push` command in the task's worktree before a push -> None when it passed (or there
+        is none), else the last 40 lines of its output. A repo whose git pre-push hook runs a long check can do the
+        check here instead, while no connection to GitHub is open: the hook then finds it done (the remote closes a
+        push that sits idle while a hook runs)."""
+        rc = self.repo_table(t["repo"])
+        if not (cmd := rc.get("pre_push")):
+            return None
+        minutes = float(rc.get("pre_push_timeout_minutes", 30))
+        code, out = run_hook(cmd, t["worktree"], minutes * 60)
+        if code == 0:
+            return None
+        tail = "\n".join(out.strip().splitlines()[-40:])
+        return f"{'timed out' if code is None else f'exit {code}'}\n{tail}"
 
     def park(self, t, body):
         self.comment(t["repo"], t["number"], body)

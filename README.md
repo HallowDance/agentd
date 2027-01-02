@@ -227,6 +227,23 @@ service, has to be set up by you beforehand, e.g. with a `NOPASSWD` sudoers rule
 running the service as a systemd user unit (`systemctl --user restart ...`). agentd does not work around a password
 prompt; the step fails and you get the failure report.
 
+### Pre-push check
+
+A repo whose git `pre-push` hook runs a long check can have agentd run that check before it pushes:
+
+```toml
+[repos."me/game"]
+pre_push = "tools/dev/check.sh"
+# pre_push_timeout_minutes = 30
+```
+
+agentd runs `bash -c "<pre_push>"` in the task's worktree before each push: when an agent finishes, and after it
+rebases a PR it is asked to merge. GitHub opens the push connection before git runs the hook, and closes a push that
+sits idle for minutes while a slow hook works; checking first, with no connection open, lets the hook see the work
+done (for example a stamp the check leaves) and finish in seconds. A failure or a timeout (default 30 minutes) pushes
+nothing: the card goes to **Needs input** with the last 40 lines of output (or, when merging, the merge is reported
+as failed with them).
+
 ### Status and notifications
 
 `agentd status` reads only the database (no config needed), so it works while the daemon runs or not. One line per task, tab-separated:
