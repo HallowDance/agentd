@@ -22,6 +22,7 @@ class Sweep(unittest.TestCase):
         self.addCleanup(d.db.close)
         d.cfg = {"owner": "o", "orphan_prs": "act"}
         d.owner, d.repos, d.running, d.cleaning, d.clones = "o", {}, {}, {}, None
+        d.restart_for = d.prs_swept_at = None
         d.board, d.coord, d.hooks = mock.Mock(), mock.Mock(), mock.Mock()
         d.comment, d.notify = mock.Mock(), mock.Mock()
         d.repo_conf = lambda repo: {"path": "/src"}

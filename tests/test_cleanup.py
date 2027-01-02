@@ -42,7 +42,7 @@ class Base(unittest.TestCase):
         d = agentd.Daemon.__new__(agentd.Daemon)  # just enough of a daemon for cleanup(), sweep() and trim()
         d.db, d.lock = agentd.open_db(":memory:"), threading.Lock()
         self.addCleanup(d.db.close)
-        d.cfg, d.repos, d.running, d.cleaning, d.restart_for = {}, {}, {}, {}, None
+        d.cfg, d.repos, d.running, d.cleaning, d.restart_for, d.prs_swept_at = {}, {}, {}, {}, None, None
         d.root = self.tmp / "worktrees"
         d.root.mkdir()
         d.coord = type("C", (), {"drop_claims": lambda *a: None})()
